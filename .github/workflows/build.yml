@@ -62,7 +62,7 @@ jobs:
         run: |
           npm install --global pnpm@8
           pnpm install --frozen-lockfile
-          pnpm tauri build --bundles nsis -- --locked
+          pnpm exec tauri build --bundles nsis -- --locked
       - name: Command line tool
         run: cargo build --release --locked -p mcpack-mcp
       - name: Collect
