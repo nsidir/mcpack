@@ -17,10 +17,13 @@ import {
   type SearchHit,
   type WatchEvent,
 } from "./types";
+import { mockFind, mockGraph, mockLeak, mockRuntime, mockUsage, mockUsages } from "./mockInsight";
 
 const listeners = new Set<(e: BackendEvent) => void>();
 const emit = (e: BackendEvent) => listeners.forEach((f) => f(e));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Packs whose objects were counted before (a second count can compare). */
+const counted = new Set<string>();
 let seq = 0;
 const uid = () => `a${(seq++).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
@@ -783,6 +786,39 @@ export const mockBackend: Backend = {
       }
     }) as Promise<T>;
   },
+
+  async graph(source) {
+    await sleep(700);
+    return mockGraph("path" in source ? source.path : findPack(source.pack).name);
+  },
+  usage: async (_source, mod) => mockUsage(mod),
+  usages: async () => mockUsages(),
+  async findContent(_source, query) {
+    await sleep(120);
+    return mockFind(query);
+  },
+  exportGraph: () => sleep(200).then(() => undefined),
+  async runtime(source) {
+    await sleep(300);
+    return mockRuntime("session", "pack" in source && session(source.pack).state.status === "running");
+  },
+  runtimeSample(packId, _profile, seconds) {
+    return track("runtime_sample", packId, `Sample ${seconds} s`, { seconds }, async () => {
+      await sleep(2000);
+      return mockRuntime("sample", true);
+    });
+  },
+  memoryCheck(packId) {
+    return track("memory_check", packId, "Count live objects", {}, async () => {
+      await sleep(900);
+      const again = counted.has(packId);
+      counted.add(packId);
+      return mockLeak(again);
+    });
+  },
+  exportRuntime: () => sleep(200).then(() => undefined),
+  pickInstance: async (kind) => (kind === "folder" ? "C:\\Games\\instances\\Old Forge" : "C:\\Downloads\\old-forge.zip"),
+  pickSave: async (_title, defaultName, ext) => `C:\\Users\\you\\${defaultName}.${ext}`,
 
   async activity() {
     return [...activity];

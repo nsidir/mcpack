@@ -19,9 +19,11 @@ pub mod config;
 pub mod diagnose;
 pub mod doctor;
 pub mod events;
+pub mod graph;
 pub mod guide;
 pub mod hotswap;
 pub mod registry;
+pub mod runtime;
 pub mod tools;
 pub mod error;
 pub mod http;
@@ -88,6 +90,10 @@ pub struct Launcher {
     pub(crate) sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     pub(crate) watches: Arc<Mutex<HashMap<String, watch::WatchHandle>>>,
     pack_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Last mod graph per source path (rebuilt when its files change).
+    graphs: Arc<Mutex<HashMap<PathBuf, Arc<graph::Graph>>>>,
+    /// Held while a graph is built, so that a second request for it waits instead of building it again.
+    graph_build: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,6 +180,8 @@ impl Launcher {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             watches: Arc::new(Mutex::new(HashMap::new())),
             pack_locks: Arc::new(Mutex::new(HashMap::new())),
+            graphs: Arc::new(Mutex::new(HashMap::new())),
+            graph_build: Arc::default(),
         })
     }
 
@@ -495,6 +503,148 @@ impl Launcher {
         })
     }
 
+    /// How the pack's mods relate (see [`graph`]). Syncs the instance first when it never was.
+    pub async fn mod_graph(&self, dir: &Path, profile: &str, refresh: bool) -> Result<Arc<graph::Graph>> {
+        let dir = Self::norm(dir);
+        let pack = Pack::load(&dir)?;
+        let eff = pack.effective(profile)?;
+        let inst = paths::instance_dir(&dir, profile);
+        let lock = {
+            let _g = self.lock_pack(&dir).await;
+            let (lock, _) = self.ensure_lock(&pack).await?;
+            let running = self.find_session(&dir, profile).is_some();
+            instance::sync(&self.ctx, &pack, &lock, profile, Some(false), running).await?;
+            lock
+        };
+        let name = pack.file.pack.name.clone();
+        let src = graph::source::Source::instance(&inst, &name, &eff.minecraft, lock.loader, &lock.loader_version);
+        self.build_graph(src, refresh).await
+    }
+
+    /// The same for any instance folder or zip (other launchers' packs included).
+    pub async fn mod_graph_at(&self, path: &Path, refresh: bool) -> Result<Arc<graph::Graph>> {
+        let path = path.to_path_buf();
+        let src = tokio::task::spawn_blocking(move || graph::source::Source::open(&path)).await.map_err(|e| Error::Other(e.to_string()))??;
+        self.build_graph(src, refresh).await
+    }
+
+    async fn build_graph(&self, src: graph::source::Source, refresh: bool) -> Result<Arc<graph::Graph>> {
+        let _one = self.graph_build.lock().await;
+        let key = src.path.clone();
+        let cached = self.graphs.lock().expect("graphs").get(&key).cloned();
+        let g = tokio::task::spawn_blocking(move || -> Result<Arc<graph::Graph>> {
+            if let Some(g) = cached.filter(|g| !refresh && g.fingerprint == src.fingerprint()) {
+                return Ok(g);
+            }
+            graph::build(&src).map(Arc::new)
+        })
+        .await
+        .map_err(|e| Error::Other(e.to_string()))??;
+        self.graphs.lock().expect("graphs").insert(key, g.clone());
+        Ok(g)
+    }
+
+    // ------------------------------------------------------------------ runtime diagnostics
+
+    /// What the last (or current) game of a profile spent its time and memory on, per thread and mod.
+    /// `file`: another recording of [`runtime::recordings`].
+    pub async fn runtime_report(&self, dir: &Path, profile: &str, file: Option<&str>) -> Result<runtime::Report> {
+        let inst = paths::instance_dir(&Self::norm(dir), profile);
+        let latest = runtime::recordings(&inst).into_iter().rfind(|r| r.kind == "session");
+        // Crash reports from before this game are old news.
+        let log = self.diagnose_since(dir, profile, None, latest.as_ref().map(|r| r.started_ms))?;
+        let Some(latest) = latest else {
+            if file.is_none() {
+                return Ok(runtime::Report::from_log(log));
+            }
+            return Err(Error::NotFound(format!("recording '{}'", file.unwrap_or_default())));
+        };
+        let g = self.mod_graph(dir, profile, false).await?;
+        let mut rep = self.runtime_report_at(inst, g, file).await?;
+        rep.log = (rep.file == latest.file).then_some(log);
+        Ok(rep)
+    }
+
+    /// The same for an instance folder of another launcher: its log and crash report.
+    pub fn runtime_report_path(&self, inst: &Path) -> runtime::Report {
+        let crash = diagnose::newest_crash_report(inst, None);
+        let text = crash.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+        runtime::Report::from_log(diagnose::analyze(&diagnose::latest_log(inst), crash.as_deref().zip(text.as_deref()), None))
+    }
+
+    async fn runtime_report_at(&self, inst: PathBuf, g: Arc<graph::Graph>, file: Option<&str>) -> Result<runtime::Report> {
+        let list = runtime::recordings(&inst);
+        let pick = match file {
+            Some(f) => list.iter().find(|r| r.file == f).ok_or_else(|| Error::NotFound(format!("recording '{f}'")))?,
+            None => list.iter().rev().find(|r| r.kind == "session").ok_or_else(|| Error::NotFound("no recorded game yet".into()))?,
+        }
+        .clone();
+        tokio::task::spawn_blocking(move || {
+            let r = runtime::load(&runtime::recordings_dir(&inst).join(&pick.file))?;
+            let mut rep = runtime::analyze(&r, &g, pick.kind, &pick.file);
+            rep.recordings = list;
+            Ok(rep)
+        })
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?
+    }
+
+    /// The raw recording behind a report (for exports).
+    pub fn recording(&self, dir: &Path, profile: &str, file: &str) -> Result<runtime::Recording> {
+        let inst = paths::instance_dir(&Self::norm(dir), profile);
+        // Only names from the list: `file` never leaves the folder.
+        if !runtime::recordings(&inst).iter().any(|r| r.file == file) {
+            return Err(Error::NotFound(format!("recording '{file}'")));
+        }
+        runtime::load(&runtime::recordings_dir(&inst).join(file))
+    }
+
+    /// Watch a running game closely for a few seconds.
+    pub async fn runtime_sample(&self, session: &str, length: Duration, interval_ms: u64) -> Result<runtime::Report> {
+        let st = self.session_status(session)?;
+        let params = serde_json::json!({"ms": length.as_millis() as u64, "interval_ms": interval_ms});
+        let raw = self.agent_call(session, "sample", params, length + Duration::from_secs(30)).await?;
+        let inst = PathBuf::from(&st.instance_dir);
+        let started = raw.get("started_ms").and_then(|v| v.as_u64()).unwrap_or_else(util::now_millis);
+        let file = runtime::save_sample(&inst, started, &raw)?;
+        let g = self.mod_graph(Path::new(&st.pack_dir), &st.profile, false).await?;
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.runtime_report_at(inst, g, Some(&name)).await
+    }
+
+    /// Count live objects and compare with the previous count of the same game.
+    /// With `wait`, counts now, waits, and counts again. The game pauses briefly for each count.
+    pub async fn memory_check(&self, session: &str, wait: Option<Duration>) -> Result<runtime::LeakReport> {
+        let st = self.session_status(session)?;
+        let count = || async {
+            let v = self.agent_call(session, "histogram", serde_json::json!({}), Duration::from_secs(120)).await?;
+            let mut h: runtime::Histogram = serde_json::from_value(v)?;
+            h.taken_ms = util::now_millis();
+            Ok::<_, Error>(h)
+        };
+        let file = runtime::recordings_dir(Path::new(&st.instance_dir)).join("heap").join(format!("{session}.json"));
+        let before = match wait {
+            Some(w) => {
+                let h = count().await?;
+                tokio::time::sleep(w).await;
+                Some(h)
+            }
+            None => std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()),
+        };
+        let now = count().await?;
+        // One file per game; those of earlier games are of no use any more.
+        if let Some(d) = file.parent() {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                if e.path() != file && e.path().extension().is_some_and(|x| x == "json") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        util::write_atomic(&file, serde_json::to_string(&now)?.as_bytes())?;
+        let g = self.mod_graph(Path::new(&st.pack_dir), &st.profile, false).await?;
+        Ok(runtime::compare(before.as_ref(), &now, &g))
+    }
+
     // ------------------------------------------------------------------ sessions
 
     /// All sessions known to any mcpack process: in-memory ones plus the on-disk registry
@@ -620,7 +770,7 @@ impl Launcher {
             quick_play_world: opts.world.clone(),
         };
         let mut sync = sync;
-        let agent = if sync.agent { self.agent_args(&inst, &mut params.extra_jvm, &mut sync.warnings).await? } else { None };
+        let agent = if sync.agent { self.agent_args(&inst, &params.game_dir.clone(), &mut params.extra_jvm, &mut sync.warnings).await? } else { None };
         let hotswap = if pack.file.dev.hotswap {
             match hotswap::endpoint_for(&inst.java) {
                 Ok(h) => Some(h),
@@ -655,7 +805,7 @@ impl Launcher {
     }
 
     /// Agent JVM arguments for this game, or `None` (with a warning) when it cannot be used.
-    async fn agent_args(&self, inst: &install::GameInstall, jvm: &mut Vec<String>, warnings: &mut Vec<String>) -> Result<Option<AgentEndpoint>> {
+    async fn agent_args(&self, inst: &install::GameInstall, game_dir: &Path, jvm: &mut Vec<String>, warnings: &mut Vec<String>) -> Result<Option<AgentEndpoint>> {
         let Some(jar) = agent::jar(&self.ctx.paths.agent_dir())? else {
             warnings.push("this mcpack build has no agent jar; in-game automation disabled".into());
             return Ok(None);
@@ -669,6 +819,7 @@ impl Launcher {
             return Ok(None);
         }
         jvm.extend(agent::jvm_args(&jar, &support, &inst.minecraft, inst.loader));
+        jvm.push(format!("-Dmcpack.agent.record={}", runtime::recordings_dir(game_dir).display()));
         Ok(Some(AgentEndpoint::new()?))
     }
 
@@ -818,6 +969,11 @@ impl Launcher {
 
     /// Diagnose the latest run of a profile (or a specific session).
     pub fn diagnose(&self, dir: &Path, profile: &str, session: Option<&str>) -> Result<Diagnosis> {
+        self.diagnose_since(dir, profile, session, None)
+    }
+
+    /// `started`: when the game behind the latest log began, if known from elsewhere.
+    fn diagnose_since(&self, dir: &Path, profile: &str, session: Option<&str>, started: Option<u64>) -> Result<Diagnosis> {
         let dir = Self::norm(dir);
         let inst = paths::instance_dir(&dir, profile);
         let (log, since, code) = match session {
@@ -828,7 +984,7 @@ impl Launcher {
             }
             None => match self.sessions.lock().expect("sessions").values().filter(|s| s.pack_dir == dir && s.profile == profile).max_by_key(|s| s.started_ms) {
                 Some(s) => (s.all_log_text(), Some(s.started_ms), s.exit().and_then(|e| e.code)),
-                None => (diagnose::latest_log(&inst), None, None),
+                None => (diagnose::latest_log(&inst), started, None),
             },
         };
         let crash = diagnose::newest_crash_report(&inst, since);

@@ -28,6 +28,11 @@ final class Handlers {
     private final Game g;
     private final Legacy legacy;
 
+    private static long longOf(Map<String, Object> p, String key, long fallback) {
+        Object v = p.get(key);
+        return v instanceof Number ? ((Number) v).longValue() : fallback;
+    }
+
     Handlers(Game g) {
         this.g = g;
         this.legacy = g.legacy() ? new Legacy(g) : null;
@@ -35,6 +40,11 @@ final class Handlers {
 
     Object dispatch(String method, final Map<String, Object> p) throws Exception {
         if (method.equals("ping")) return "pong";
+        // What the JVM itself can tell: the same for every game version, even while it starts or hangs.
+        if (method.equals("sample")) return Recorder.sample(g.instrumentation(), longOf(p, "ms", 10000), longOf(p, "interval_ms", 20));
+        if (method.equals("memory")) return Memory.now();
+        if (method.equals("histogram")) return Memory.histogram(g.instrumentation(), (int) longOf(p, "max", 400));
+        if (method.equals("heap_dump")) return Memory.dump(p.get("path") == null ? null : p.get("path").toString());
         if (legacy != null) return legacy.dispatch(method, p);
         switch (method) {
             case "status":

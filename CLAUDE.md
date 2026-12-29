@@ -11,8 +11,15 @@ desktop UI (`app/`, Tauri 2 + React; its `src-tauri` is a standalone crate).
 - Agent: `cd agent-mod && ./gradlew dist` (Gradle 8.14, JDK 21, emits Java 8 bytecode; `dist/mcpack-agent.jar` is embedded
   by core's build.rs). It is a `-javaagent` driven by reflection with Mojang names; `agent/mappings.rs` writes the
   per-version name mappings. Never touch game classes before `Game.startedUp` (Forge loads them untransformed).
+- Mod graph: `core/src/graph/` (`scan` reads jars in parallel, `mod.rs` builds edges, `usage` verdicts, `issues`, `export`).
+  Edges point from the user to the used; every edge keeps evidence. Relation ids are listed in `graph::RELATIONS`; the app
+  has labels and colours for them in `api/insight.ts` and `graph/colors.ts`.
+- Runtime diagnostics: the agent (`Recorder`, `Sampler`, `Memory`) only writes raw stacks and numbers; `core/src/runtime/` does all
+  attribution (`blame`), findings and leak comparison, so old recordings profit from fixes.
 - Versions: never edit by hand; `python scripts/version.py bump patch|minor|major|X.Y.Z` updates all
   eight places (both Cargo.toml, package.json, tauri.conf.json, both Cargo.lock). The agent mod is versioned separately.
+- CI: `.github/workflows/build.yml` tests on Linux and Windows; a pushed tag `vX.Y.Z` (must equal the version) also builds the
+  Windows app, installer and CLI into a draft release, which a person publishes.
 - Git hooks (prek, `.pre-commit-config.yaml`; `prek install` once per clone): pre-commit checks version sync,
   API keys, stray archives/binaries, cargo check (workspace + app), app tsc; pre-push also runs `cargo test`.
   Never bypass with `--no-verify`; fix the cause. A CurseForge key never goes in the repo (env `MCPACK_CURSEFORGE_API_KEY`).

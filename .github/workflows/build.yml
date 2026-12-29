@@ -1,0 +1,98 @@
+# Tests every push. A version tag (v1.2.3) also builds the Windows app and puts it in a draft release:
+#
+#   python scripts/version.py bump minor && git commit -am "…" && git tag v0.7.0 && git push origin main v0.7.0
+#
+# Look the draft over under Releases, then publish it. "Run workflow" builds without releasing.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # version.py compares with the latest tag
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Versions agree
+        run: python scripts/version.py check
+      - name: Tag matches the version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: test "v$(python scripts/version.py show)" = "$GITHUB_REF_NAME"
+      - run: cargo test --workspace --locked
+      - name: App types
+        working-directory: app
+        run: |
+          npm install --global pnpm@8
+          pnpm install --frozen-lockfile
+          pnpm exec tsc --noEmit
+
+  windows:
+    if: github.event_name != 'pull_request' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Desktop app
+        working-directory: app
+        run: |
+          npm install --global pnpm@8
+          pnpm install --frozen-lockfile
+          pnpm tauri build --bundles nsis -- --locked
+      - name: Command line tool
+        run: cargo build --release --locked -p mcpack-mcp
+      - name: Collect
+        shell: bash
+        run: |
+          v=$(python scripts/version.py show)
+          mkdir out
+          cp app/src-tauri/target/release/mcpack-app.exe "out/mcpack-$v-windows-x64-portable.exe"
+          cp app/src-tauri/target/release/bundle/nsis/*-setup.exe "out/mcpack-$v-windows-x64-setup.exe"
+          cp target/release/mcpack.exe "out/mcpack-$v-windows-x64-cli.exe"
+          ls -l out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: out/
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [test, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows
+          path: out
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --draft --verify-tag --generate-notes --title "mcpack ${GITHUB_REF_NAME#v}"

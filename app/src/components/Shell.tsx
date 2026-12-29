@@ -1,4 +1,4 @@
-import { Activity, CircleAlert, CircleCheck, Download, Info, LoaderCircle, Minus, Plus, Search, Settings, Square, X } from "lucide-react";
+import { Activity, CircleAlert, CircleCheck, Download, Info, LoaderCircle, Minus, Plus, Search, Settings, Square, Waypoints, X } from "lucide-react";
 import { isDesktop } from "../api";
 import { importPack, isActive, stateLabel, useStore } from "../store";
 import { Dot, fmt, IconButton, Kbd, useNow } from "./ui";
@@ -105,6 +105,10 @@ export function Sidebar() {
         })}
       </div>
       <div className="side-foot">
+        <button type="button" className="nav" title="Graph the mods of an instance of another launcher, or of a modpack zip" aria-current={view === "inspect" ? "page" : undefined} onClick={() => setView("inspect")}>
+          <Waypoints size={15} />
+          Inspect a modpack
+        </button>
         <button type="button" className="nav" aria-current={view === "activity" ? "page" : undefined} onClick={() => setView("activity")}>
           <Activity size={15} />
           Activity

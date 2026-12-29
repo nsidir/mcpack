@@ -7,14 +7,16 @@ import {
   BackendError,
   type ContentEntry,
   type GlobalConfig,
+  type GraphSource,
   type InstanceState,
   type LogLine,
+  type ModGraph,
   type Pack,
   type WatchEvent,
 } from "./api";
 
-export type View = "pack" | "activity" | "settings";
-export type PackTab = "overview" | "content" | "console" | "agent";
+export type View = "pack" | "inspect" | "activity" | "settings";
+export type PackTab = "overview" | "content" | "console" | "agent" | "graph" | "diagnostics";
 export type Theme = "system" | "dark" | "light";
 export type Dialog = null | "palette" | "add-content" | "new-pack" | "export-pack" | "versions" | "delete-pack";
 
@@ -122,6 +124,15 @@ interface State {
   activity: ActivityEvent[];
   config: GlobalConfig | null;
   toasts: Toast[];
+  /** Mod graphs by `sourceKey`. */
+  graphs: Record<string, { graph?: ModGraph; loading: boolean; error?: string } | undefined>;
+  /** Instance folder or archive of another launcher being looked into (view "inspect"). */
+  inspecting: string | null;
+  /** Mod to select when the graph opens. */
+  graphFocus: string | null;
+  loadGraph(source: GraphSource, refresh?: boolean): Promise<void>;
+  inspect(path: string): void;
+  showInGraph(mod: string): void;
   /** A modpack import is in flight. */
   importing: boolean;
   /** Installed entry whose version is being chosen (dialog "versions"). */
@@ -144,6 +155,8 @@ interface State {
   runCommand(packId: string, command: string): Promise<void>;
   screenshot(packId: string): Promise<void>;
 }
+
+export const sourceKey = (s: GraphSource) => ("path" in s ? s.path : `${s.pack}|${s.profile}`);
 
 let toastId = 0;
 let replId = 0;
@@ -168,6 +181,9 @@ export const useStore = create<State>((set, get) => ({
   config: null,
   toasts: [],
   importing: false,
+  graphs: {},
+  inspecting: null,
+  graphFocus: null,
   versionTarget: null,
   pickVersion: (entry) => set({ versionTarget: entry, dialog: "versions" }),
 
@@ -251,6 +267,27 @@ export const useStore = create<State>((set, get) => ({
     set({ theme });
   },
   open: (dialog) => set({ dialog }),
+
+  async loadGraph(source, refresh) {
+    const key = sourceKey(source);
+    const now = get().graphs[key];
+    if (now?.loading || (now?.graph && !refresh)) return;
+    const put = (g: { graph?: ModGraph; loading: boolean; error?: string }) => set((s) => ({ graphs: { ...s.graphs, [key]: g } }));
+    put({ graph: now?.graph, loading: true });
+    try {
+      put({ graph: await backend.graph(source, refresh), loading: false });
+    } catch (err) {
+      put({ graph: now?.graph, loading: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  },
+  inspect(path) {
+    set({ inspecting: path, view: "inspect" });
+    void get().loadGraph({ path });
+  },
+  showInGraph(mod) {
+    set({ graphFocus: mod });
+    get().setTab("graph");
+  },
 
   toast(kind, text, code) {
     const id = ++toastId;

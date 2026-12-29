@@ -328,7 +328,10 @@ pub fn analyze(log: &[String], crash: Option<(&Path, &str)>, exit_code: Option<i
                 .evidence(l.trim()),
             );
         }
-        if let Some(c) = p.missing_class.captures(l) {
+        // "Error loading class: x (ClassNotFoundException: x)": Mixin looked for a class to patch in a
+        // mod that is not installed, and moved on.
+        let optional_target = l.contains("Error loading class:");
+        if let Some(c) = p.missing_class.captures(l).filter(|_| !optional_target) {
             let class = c[1].to_string();
             if !class.starts_with("net.minecraft") || class.contains("$") {
                 let owner = mod_for_class(&class);
@@ -458,6 +461,14 @@ pub fn latest_log(instance: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_mixin_targets_are_not_problems() {
+        let log = vec!["[10:06:09] [main/WARN] [mixin/]: Error loading class: mekanism/client/Suit (java.lang.ClassNotFoundException: mekanism.client.Suit)".to_string()];
+        assert!(analyze(&log, None, None).problems.is_empty());
+        let log = vec!["java.lang.ClassNotFoundException: mekanism.client.Suit".to_string()];
+        assert_eq!(analyze(&log, None, Some(1)).problems[0].kind, "missing_class");
+    }
 
     #[test]
     fn forge_missing_deps() {

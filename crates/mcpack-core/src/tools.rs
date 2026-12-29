@@ -41,6 +41,7 @@ impl CallContext {
 const QUIET: &[&str] = &[
     "app_info", "config_get", "pack_list", "pack_show", "pack_get", "profile_show", "sessions", "session_status", "logs",
     "activity", "watch_events", "watches", "minecraft_versions", "loader_versions", "agent_status", "help", "overview",
+    "mod_graph", "mod_usage", "runtime_report",
 ];
 
 // ---------------------------------------------------------------- definitions
@@ -212,6 +213,54 @@ pub fn all_definitions() -> Vec<Value> {
             "Detect and automatically fix pack problems (missing deps, wrong-version mods, out of memory...), iterating until clean. smoke=true also launches the game to catch runtime crashes.",
             json!({"pack": p_pack(), "profile": p_profile(), "smoke": {"type": "boolean"}, "apply": {"type": "boolean"}, "max_rounds": {"type": "integer"}, "timeout_secs": {"type": "integer"}}),
             &["pack"],
+        ),
+        tool(
+            "mod_graph",
+            "Graph how the pack's mods relate: dependencies, recipes and items, tags, load conditions, code, configs, scripts. Also lists issues (missing or broken content) and insights (unused libraries, leftover configs, missing optional mods). Give `pack`, or `path` for any instance folder or modpack zip (other launchers too, Forge 1.7.10 – 1.12.2 included). `out` writes a file instead: .json, .dot, .graphml, .csv, or .trace.json (how the scan ran).",
+            json!({
+                "pack": p_pack(), "profile": p_profile(),
+                "path": {"type": "string", "description": "instance folder or .zip/.mrpack instead of a pack"},
+                "evidence": {"type": "integer", "description": "examples kept per relation (default 3)"},
+                "refresh": {"type": "boolean", "description": "scan again even if nothing changed"},
+                "out": {"type": "string", "description": "file to write"},
+            }),
+            &[],
+        ),
+        tool(
+            "mod_usage",
+            "Is this mod used by anything? Says who uses it and how (dependency, recipe, tag, code, config, script), what it uses, what would break without it, and which libraries only it needs. Without `mod`: a verdict for every mod, least used first (unused | optional | used | required).",
+            json!({
+                "pack": p_pack(), "profile": p_profile(),
+                "path": {"type": "string", "description": "instance folder or .zip/.mrpack instead of a pack"},
+                "mod": {"type": "string", "description": "mod id, name or file"},
+                "evidence": {"type": "integer", "description": "examples per relation (default 10)"},
+                "content": {"type": "boolean", "description": "also list its items, recipes, tags and configs"},
+                "find": {"type": "string", "description": "instead of a mod: an item, recipe, tag or config to look up — who adds it, makes it and uses it"},
+            }),
+            &[],
+        ),
+        tool(
+            "runtime_report",
+            "What the last (or running) game spent its time and memory on: CPU per thread, which mod is behind it and in which method, startup cost per mod, garbage collection and memory growth. Read from the recording every game launched with the agent leaves behind, so it also works after a crash. `out` writes a file: .json, .txt, .trace.json (Chrome trace) or .folded (stacks for a flame graph viewer).",
+            json!({
+                "pack": p_pack(), "profile": p_profile(),
+                "file": {"type": "string", "description": "an older recording (see `recordings` in the result)"},
+                "out": {"type": "string", "description": "file to write"},
+                "path": {"type": "string", "description": "another launcher's instance folder instead of a pack (only its log and crash report can be read)"},
+            }),
+            &[],
+        ),
+        tool(
+            "runtime_sample",
+            "Profile the running game for a few seconds and report CPU per thread and mod. Do it while the problem (lag, low FPS) is happening.",
+            with_sess(json!({"seconds": {"type": "integer", "description": "default 10, max 120"}, "interval_ms": {"type": "integer", "description": "default 20"}})),
+            &[],
+        ),
+        tool(
+            "memory_check",
+            "Look for memory leaks in the running game: counts live objects per mod and compares with the previous count of this session. The first call only counts, unless `seconds` is given (count, wait, count again). Each count makes the game pause briefly.",
+            with_sess(json!({"seconds": {"type": "integer", "description": "wait between two counts (300 or more tells most)"}})),
+            &[],
         ),
         tool("install", "Download Minecraft, loader, libraries, assets and Java for a pack (launch does this too).", json!({"pack": p_pack(), "profile": p_profile()}), &["pack"]),
         tool(
@@ -707,6 +756,61 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
             let opts: SmokeOptions = from(a)?;
             to(l.smoke_test(&pack_arg(a)?, opts).await?)
         }
+        "mod_graph" => {
+            let g = graph_arg(l, a).await?;
+            let Some(out) = s(a, "out") else { return to(g.trimmed(u(a, "evidence").unwrap_or(3) as usize)) };
+            use crate::graph::export;
+            let text = match () {
+                _ if out.ends_with(".trace.json") => export::trace(&g.run),
+                _ if out.ends_with(".json") => serde_json::to_string_pretty(&*g)?,
+                _ if out.ends_with(".dot") => export::dot(&g),
+                _ if out.ends_with(".graphml") => export::graphml(&g),
+                _ if out.ends_with(".csv") => export::csv(&g),
+                _ => return Err(Error::Invalid("out must end in .json, .dot, .graphml, .csv or .trace.json".into())),
+            };
+            util::write_atomic(Path::new(&out), text.as_bytes())?;
+            Ok(json!({"path": out, "bytes": text.len(), "summary": g.summary}))
+        }
+        "mod_usage" => {
+            let g = graph_arg(l, a).await?;
+            use crate::graph::usage;
+            if let Some(q) = s(a, "find") {
+                return to(usage::search(&g, &q, u(a, "limit").unwrap_or(40) as usize));
+            }
+            let Some(m) = s(a, "mod") else {
+                let list: Vec<Value> = usage::all(&g)
+                    .into_iter()
+                    .map(|x| json!({"id": x.id, "name": x.name, "file": x.file, "library": x.library, "verdict": x.verdict, "reason": x.reason, "used_by": x.used_by.len()}))
+                    .collect();
+                return Ok(Value::Array(list));
+            };
+            let n = g.find(&m).ok_or_else(|| Error::NotFound(format!("no mod '{m}' in {}", g.source.name)))?;
+            let mut v = to(usage::of(&g, n, u(a, "evidence").unwrap_or(10) as usize))?;
+            if b(a, "content").unwrap_or(false) {
+                v["content"] = usage::content(n, 500);
+            }
+            Ok(v)
+        }
+        "runtime_report" if s(a, "path").is_some() => to(l.runtime_report_path(Path::new(&req(a, "path")?))),
+        "runtime_report" => {
+            let (dir, profile) = (pack_arg(a)?, profile_arg(a));
+            let rep = l.runtime_report(&dir, &profile, s(a, "file").as_deref()).await?;
+            let Some(out) = s(a, "out") else { return to(rep) };
+            let text = match () {
+                _ if out.ends_with(".trace.json") => crate::runtime::trace(&rep),
+                _ if out.ends_with(".json") => serde_json::to_string_pretty(&rep)?,
+                _ if out.ends_with(".txt") => rep.text.clone(),
+                _ if out.ends_with(".folded") => crate::runtime::folded(&l.recording(&dir, &profile, &rep.file)?),
+                _ => return Err(Error::Invalid("out must end in .json, .txt, .trace.json or .folded".into())),
+            };
+            util::write_atomic(Path::new(&out), text.as_bytes())?;
+            Ok(json!({"path": out, "bytes": text.len()}))
+        }
+        "runtime_sample" => {
+            let secs = u(a, "seconds").unwrap_or(10).clamp(1, 120);
+            to(l.runtime_sample(&session_arg(l, a)?, Duration::from_secs(secs), u(a, "interval_ms").unwrap_or(20)).await?)
+        }
+        "memory_check" => to(l.memory_check(&session_arg(l, a)?, u(a, "seconds").map(|s| Duration::from_secs(s.clamp(1, 3600)))).await?),
         "diagnose" => to(l.diagnose(&pack_arg(a)?, &profile_arg(a), s(a, "session").as_deref())?),
         "search_mods" => {
             let mut f = SearchFilters { minecraft: s(a, "minecraft"), loader: None, kind: None, limit: u(a, "limit").unwrap_or(10) as u32 };
@@ -831,6 +935,15 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
         }
         "activity" => to(registry::read_activity(&l.ctx.paths, u(a, "limit").unwrap_or(200) as usize, u(a, "since"), s(a, "tool").as_deref())),
         other => Err(Error::NotFound(format!("unknown tool '{other}' (see tools/list)"))),
+    }
+}
+
+/// The graph a call is about: a pack's, or any folder / archive given as `path`.
+async fn graph_arg(l: &Launcher, a: &Value) -> Result<std::sync::Arc<crate::graph::Graph>> {
+    let refresh = b(a, "refresh").unwrap_or(false);
+    match s(a, "path") {
+        Some(p) => l.mod_graph_at(Path::new(&p), refresh).await,
+        None => l.mod_graph(&pack_arg(a)?, &profile_arg(a), refresh).await,
     }
 }
 

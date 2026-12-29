@@ -47,6 +47,10 @@ final class Game {
         this.legacy = "mcp".equals(map.namespace);
     }
 
+    Instrumentation instrumentation() {
+        return inst;
+    }
+
     boolean legacy() {
         return legacy;
     }

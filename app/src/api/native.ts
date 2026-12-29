@@ -6,6 +6,7 @@
 // `tool` uses the same names as `mcpack call <tool>` / MCP tools, so the UI, the CLI and
 // AI agents all drive one surface. This file only adapts result shapes to ./types.ts.
 
+import type { LeakReport, ModGraph, RuntimeReport, SearchResult, Usage, UsageRow } from "./insight";
 import {
   type ActivityEvent,
   type Backend,
@@ -215,6 +216,29 @@ export const nativeBackend: Backend = {
     await call("stop", { pack });
   },
   agent: (pack, method, params = {}) => call("agent_call", { pack, method, params }),
+  graph: (source, refresh) => call<ModGraph>("mod_graph", { ...source, refresh: !!refresh, evidence: 3 }),
+  usage: (source, mod) => call<Usage>("mod_usage", { ...source, mod, evidence: 25, content: true }),
+  usages: (source) => call<UsageRow[]>("mod_usage", { ...source }),
+  findContent: (source, find) => call<SearchResult[]>("mod_usage", { ...source, find, limit: 32 }),
+  async exportGraph(source, out) {
+    await call("mod_graph", { ...source, out });
+  },
+  runtime: (source, file) => call<RuntimeReport>("runtime_report", { ...source, file }),
+  runtimeSample: (pack, profile, seconds) => call<RuntimeReport>("runtime_sample", { pack, profile, seconds }),
+  memoryCheck: (pack, profile, seconds) => call<LeakReport>("memory_check", { pack, profile, seconds }),
+  async exportRuntime(pack, profile, file, out) {
+    await call("runtime_report", { pack, profile, file, out });
+  },
+  async pickInstance(kind) {
+    const r = await tauri().dialog.open(
+      kind === "folder"
+        ? { title: "Open an instance folder (the one with mods in it)", multiple: false, directory: true }
+        : { title: "Open a modpack archive", multiple: false, directory: false, filters: [{ name: "Modpack (.zip, .mrpack)", extensions: ["zip", "mrpack"] }] },
+    );
+    return typeof r === "string" ? r : null;
+  },
+  pickSave: (title, defaultName, ext, label) =>
+    tauri().dialog.save({ title, defaultPath: `${defaultName}.${ext}`, filters: [{ name: label, extensions: [ext] }] }),
   async activity() {
     const raw = await call<RawActivity[]>("activity", { limit: 300 });
     return raw.map(toActivity);

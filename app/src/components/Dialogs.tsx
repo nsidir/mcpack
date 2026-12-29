@@ -23,6 +23,7 @@ import {
   SquareTerminal,
   Sun,
   Upload,
+  Waypoints,
 } from "lucide-react";
 import { backend, type ContentKind, type Loader, LOADER_LABEL, PACK_FORMATS, type PackFormat, type SearchHit, type VersionSummary } from "../api";
 import { agentAction, importPack, isActive, launch, openUrl, pageUrl, profileOf, stop, usePack, useStore } from "../store";
@@ -68,9 +69,12 @@ function useCommands(): Command[] {
         { id: "t2", group: "Go to", label: "Content", icon: <Boxes size={15} />, keys: ["Ctrl", "2"], run: () => s.setTab("content") },
         { id: "t3", group: "Go to", label: "Console", icon: <SquareTerminal size={15} />, keys: ["Ctrl", "3"], run: () => s.setTab("console") },
         { id: "t4", group: "Go to", label: "Agent", icon: <Bot size={15} />, keys: ["Ctrl", "4"], run: () => s.setTab("agent") },
+        { id: "t5", group: "Go to", label: "Mod graph", icon: <Waypoints size={15} />, keys: ["Ctrl", "5"], run: () => s.setTab("graph") },
+        { id: "t6", group: "Go to", label: "Diagnostics", icon: <Activity size={15} />, keys: ["Ctrl", "6"], run: () => s.setTab("diagnostics") },
       );
     }
     out.push(
+      { id: "inspect", group: "Go to", label: "Inspect a modpack…", icon: <Waypoints size={15} />, run: () => s.setView("inspect") },
       { id: "activity", group: "Go to", label: "Activity", icon: <Activity size={15} />, run: () => s.setView("activity") },
       { id: "settings", group: "Go to", label: "Settings", icon: <Settings size={15} />, keys: ["Ctrl", ","], run: () => s.setView("settings") },
     );

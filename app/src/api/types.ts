@@ -1,6 +1,8 @@
 // Domain types for the UI. These mirror what mcpack-core exposes through its tools
 // (`mcpack call <tool>` / MCP `tools/call`). Field names follow the backend's JSON.
 
+import type { GraphSource, LeakReport, ModGraph, RuntimeReport, SearchResult, Usage, UsageRow } from "./insight";
+
 export type Loader = "fabric" | "quilt" | "forge" | "neoforge" | "vanilla";
 
 /** Display names of the loaders. */
@@ -278,5 +280,26 @@ export interface Backend {
   activity(): Promise<ActivityEvent[]>;
   getConfig(): Promise<GlobalConfig>;
   saveConfig(cfg: GlobalConfig): Promise<void>;
+  /** How the mods of a pack (or any instance folder / zip) relate. */
+  graph(source: GraphSource, refresh?: boolean): Promise<ModGraph>;
+  /** One mod: who uses it and how, what it uses, what would break without it. */
+  usage(source: GraphSource, mod: string): Promise<Usage>;
+  /** A verdict for every mod, least used first. */
+  usages(source: GraphSource): Promise<UsageRow[]>;
+  /** Items, recipes, tags and configs across the pack. */
+  findContent(source: GraphSource, query: string): Promise<SearchResult[]>;
+  /** Write the graph to a file; the extension picks the format. */
+  exportGraph(source: GraphSource, out: string): Promise<void>;
+  /** CPU per thread and mod, memory: the latest recorded game, or the recording `file`. For a path only its log can be read. */
+  runtime(source: GraphSource, file?: string): Promise<RuntimeReport>;
+  /** Profile the running game for some seconds. */
+  runtimeSample(packId: string, profile: string, seconds: number): Promise<RuntimeReport>;
+  /** Count live objects and compare with the previous count (or with one taken `seconds` earlier). */
+  memoryCheck(packId: string, profile: string, seconds?: number): Promise<LeakReport>;
+  exportRuntime(packId: string, profile: string, file: string, out: string): Promise<void>;
+  /** Ask for an instance folder or a modpack archive to look into. null = cancelled. */
+  pickInstance(kind: "folder" | "archive"): Promise<string | null>;
+  /** Ask where to save a file. null = cancelled. */
+  pickSave(title: string, defaultName: string, ext: string, label: string): Promise<string | null>;
   subscribe(fn: (e: BackendEvent) => void): () => void;
 }

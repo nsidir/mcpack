@@ -5,10 +5,11 @@ import { DeletePackDialog, VersionDialog } from "./components/ContentDialogs";
 import { Sidebar, StatusBar, Titlebar, Toasts } from "./components/Shell";
 import { Button, Empty } from "./components/ui";
 import { importPack, launch, type PackTab, usePack, useStore } from "./store";
+import { InspectPage } from "./views/GraphTab";
 import { PackView } from "./views/PackView";
 import { ActivityPage, SettingsPage } from "./views/Pages";
 
-const TABS: PackTab[] = ["overview", "content", "console", "agent"];
+const TABS: PackTab[] = ["overview", "content", "console", "agent", "graph", "diagnostics"];
 
 function useTheme() {
   const theme = useStore((s) => s.theme);
@@ -40,7 +41,7 @@ function useShortcuts() {
       } else if (e.key === "Enter" && pack) {
         e.preventDefault();
         launch(pack);
-      } else if (e.key >= "1" && e.key <= "4" && pack) {
+      } else if (e.key >= "1" && e.key <= "6" && pack) {
         e.preventDefault();
         s.setTab(TABS[Number(e.key) - 1]);
       }
@@ -65,6 +66,8 @@ export function App() {
       <main className="main">
         {!ready ? null : view === "activity" ? (
           <ActivityPage />
+        ) : view === "inspect" ? (
+          <InspectPage />
         ) : view === "settings" ? (
           <SettingsPage />
         ) : pack ? (

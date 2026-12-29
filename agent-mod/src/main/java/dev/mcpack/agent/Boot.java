@@ -33,7 +33,9 @@ public final class Boot {
             public void run() {
                 try {
                     Game game = new Game(inst, Mappings.load(mappings));
-                    new Server(Integer.parseInt(port.trim()), token, new Handlers(game)).run();
+                    Handlers handlers = new Handlers(game);
+                    Recorder.start(inst, handlers);
+                    new Server(Integer.parseInt(port.trim()), token, handlers).run();
                 } catch (Throwable e) {
                     Log.error("agent failed to start", e);
                 }

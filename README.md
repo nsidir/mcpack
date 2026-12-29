@@ -17,6 +17,11 @@ same operations work from the **desktop app**, the **`mcpack` CLI**, scripts, or
   rebuilt mods can have their code hot-swapped into the running game (`dev.hotswap`), and
   changes that need a restart are reported with the reason (or restart the game and rejoin
   your world automatically with `dev.restart = "auto"`).
+- **Mod graph**: who needs, uses, supports or breaks whom — from dependencies, recipes, tags,
+  configs, scripts and the code itself — and for every mod whether anything in the pack uses it.
+  Works on packs, on instance folders of other launchers and on modpack zips.
+- **Runtime diagnostics**: every game leaves a recording of CPU time per thread and mod, garbage
+  collection and memory growth; a running game can be sampled and checked for leaks.
 - **Every loader, every version**: vanilla, Fabric, Quilt, Forge and NeoForge on any Minecraft
   version they exist for (Forge from 1.6 on, installed from its official installer). The
   in-game agent (status, commands, worlds, screenshots, live reload) works on all of them from
@@ -34,6 +39,8 @@ same operations work from the **desktop app**, the **`mcpack` CLI**, scripts, or
 | `examples/` | Example `pack.toml` |
 
 ## Run it
+
+Ready-made Windows builds are under [Releases](https://github.com/nsidir/mcpack/releases). From source:
 
 Prerequisites: Rust (stable), Node.js + pnpm (for the app). Java is downloaded automatically.
 
@@ -114,6 +121,39 @@ their old version until then.
 
 Files in `overrides/` (and `profiles/<name>/overrides/`) are copied into the instance.
 Instances live in `<pack>/run/<profile>`.
+
+## Mod graph
+
+`mod_graph` (app: *Mod graph*, or *Inspect a modpack* for packs of other launchers) opens every jar
+and relates the mods. An edge points from the mod that uses to the one it uses:
+
+| Relation | Read from |
+| --- | --- |
+| requires, optional, incompatible, bundles | mod metadata of every loader, including `@Mod` annotations and `mcmod.info` |
+| materials, makes, machines | recipes, loot and world generation data |
+| tags, loads_with, overrides | tag files, load conditions, files shipped for another mod's namespace |
+| code | class references, item ids and mod ids in the bytecode |
+| config, script | config files, KubeJS and CraftTweaker scripts, data packs |
+
+Every edge has a weight and its evidence. `mod_usage` answers "is this mod used?" with *required*,
+*used*, *optional* or *unused*, what would stop loading without it, and which libraries only it
+needs; with `find=` it looks up an item, recipe, tag or config. `out=` exports JSON, GraphML, DOT, CSV
+or a Chrome trace of the scan. References that only exist at runtime (names built from pieces, reflection) are not seen.
+
+## Runtime diagnostics
+
+The agent samples all threads ten times a second and charges the CPU time each thread really used to
+the mod on its stack; mixins count for the mod that added them. The recording is in
+`<instance>/.mcpack/runtime` (last five games), is saved every 20 s and so survives a crash.
+
+- `runtime_report` (app: *Diagnostics*): threads and mods by CPU time for starting, menus and playing,
+  hottest methods, what threads wait for, garbage collection, memory trend, and findings in words.
+- `runtime_sample`: the same for the next seconds of a running game, in finer steps.
+- `memory_check`: counts live objects per mod and compares with the previous count. What a mod keeps in
+  plain Java lists and maps appears as Java objects; agent method `heap_dump` writes a full dump for that.
+
+Recording costs about 2 % of one core. Garbage collection, the compiler and graphics driver threads are
+not Java threads and are only reported as a sum. It needs a game launched by mcpack with the agent on.
 
 ## Data
 

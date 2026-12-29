@@ -16,6 +16,7 @@ pub const GROUPS: &[(&str, &str, &[&str])] = &[
     ("settings", "Pack settings", &["pack_get", "pack_set", "pack_unset", "profile_show", "config_get", "config_set"]),
     ("content", "Mods and content", &["search_mods", "mod_versions", "pack_add", "pack_remove", "update", "check_updates", "resolve"]),
     ("check", "Check and repair", &["check", "doctor", "diagnose", "sync", "install"]),
+    ("insight", "Mod graph and runtime diagnostics", &["mod_graph", "mod_usage", "runtime_report", "runtime_sample", "memory_check"]),
     ("run", "Run the game", &["launch", "stop", "restart", "sessions", "session_status", "wait_ready", "logs", "smoke_test"]),
     ("game", "In-game (needs the agent)", &["world_enter", "world_leave", "game_command", "screenshot", "reload", "agent_call"]),
     ("hot", "Hot reload", &["watch_start", "watch_stop", "watches", "watch_events", "hot_apply"]),
@@ -57,6 +58,8 @@ const TOPICS: &[(&str, &str)] = &[
 - Import/share: import_pack file=x.mrpack|x.zip → … ; export_pack pack=… format=mrpack|curseforge out=….
 - Play/test: launch pack=… [profile] [world=<level id>] (wait=true waits for the title screen) → session_status / logs tail=50 → stop.
 - Something broke: diagnose pack=… (log + crash report → problems with fixes) → doctor pack=… (applies fixes, smoke=true also launches) → check pack=….
+- Is a mod needed / who uses it: mod_usage pack=… (all mods) or mod=<id>; mod_graph for the whole picture. See help topic=insight.
+- Lag, slow start, memory: play (launch), then runtime_report pack=…; while it lags runtime_sample; memory_check twice. See help topic=insight.
 - Change a setting: help topic=pack-settings, then pack_set pack=… path=jvm.memory value=\"6G\".
 - Pick a version: mod_versions id=<slug> pack=… → pack_add pack=… id=<slug> version=<version_number> (re-adding pins it); update pack=… ids=[slug] goes back to latest.
 - In-game automation: launch → wait_ready → world_enter name=test flat=true (creates or joins) → game_command command=\"time set day\" → screenshot.
@@ -82,6 +85,18 @@ Global launcher settings (not per pack): config_get / config_set key=curseforge_
 - a rebuilt mod with dev.hotswap = true (set before launching): changed method bodies are hot-swapped over the JVM debug agent (action hotswapped). New classes, mixins, mod metadata (fabric.mod.json, mods.toml…), added/removed mods, or (on a standard JVM) new methods/fields need a restart; hotswap_failed says why;
 - anything needing a restart: action restart_needed with restart_reasons (dev.restart = \"ask\", the default) — call restart session=… to apply; with dev.restart = \"auto\" it restarts and rejoins the world (action restarted).
 Read results with watch_events watch=<id> since=<last seq>. hot_apply applies the current state once without watching. A game started by another process cannot be hot-swapped from here.",
+    ),
+    (
+        "insight",
+        "Mod graph (static, no game needed; pack=… or path=<instance folder or modpack zip of any launcher>):
+- mod_usage: verdict per mod — required (another mod does not load without it), used (recipes, tags, scripts or code build on it), optional (only optional support or config mentions), unused. mod=<id> gives who uses it, what it uses, the evidence, what breaks without it. `unused` only means no other mod needs it: it may still be the reason to play the pack.
+- mod_usage find=<text>: who adds, makes and uses an item, recipe, tag or config.
+- mod_graph: all nodes, relations, issues and insights; out=x.graphml|.dot|.csv|.json|.trace.json for other tools.
+Runtime (needs a game launched by mcpack with the agent, the default):
+- runtime_report: the latest game — also after a crash. phases[].threads: core_pct (100 = one core full), who is behind it (mods), hot methods, waits. phases[].mods: own_ms is the mod's code, called_ms the Minecraft/library code it caused. memory.trend: steady | growing | tight | unknown (under 5 minutes).
+- Read it like this: Render thread near 100% → its top mods cost FPS; waits mostly in graphics card → shaders, resolution, render distance; Server thread near 100% → tick lag; high gc_pct or trend tight → more jvm.memory.
+- runtime_sample seconds=10 while it lags shows that moment only.
+- memory_check now and again after 5+ minutes of standing still: growing objects of one mod, or old_world_kept after changing worlds, is a leak.",
     ),
     (
         "testing",

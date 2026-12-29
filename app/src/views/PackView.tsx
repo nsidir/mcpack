@@ -1,8 +1,10 @@
-import { Bot, Boxes, Check, Copy, FolderOpen, Gauge, LoaderCircle, Play, RefreshCw, RotateCw, Square, SquareTerminal, Trash2, Upload } from "lucide-react";
+import { Activity, Bot, Boxes, Check, Copy, FolderOpen, Gauge, LoaderCircle, Play, RefreshCw, RotateCw, Square, SquareTerminal, Trash2, Upload, Waypoints } from "lucide-react";
 import { type CSSProperties, type ReactNode, useMemo, useState } from "react";
 import { backend, type InstanceState, LOADER_LABEL, type Loader, type Pack, PHASES } from "../api";
 import { Badge, Button, copy, Dot, fmt, IconButton, useNow } from "../components/ui";
 import { launch, openFolder, type PackTab, pendingRestart, profileOf, restartGame, setProfile, stateLabel, stop, useStore } from "../store";
+import { DiagnosticsTab } from "./DiagnosticsTab";
+import { GraphTab } from "./GraphTab";
 import { HotReloadPanel } from "./HotReload";
 import { AgentTab, ConsoleTab, ContentTab } from "./PackTabs";
 import { OriginBadge, StatusIcon } from "./Pages";
@@ -14,12 +16,16 @@ export function PackView({ pack }: { pack: Pack }) {
   const setTab = useStore((s) => s.setTab);
   const count = useStore((s) => s.content[pack.id]?.length);
   const instance = useStore((s) => s.instances[pack.id]);
+  const profile = profileOf(pack);
+  const source = useMemo(() => ({ pack: pack.id, profile }), [pack.id, profile]);
 
   const tabs: { id: PackTab; label: string; icon: ReactNode; n?: number }[] = [
     { id: "overview", label: "Overview", icon: <Gauge size={14} /> },
     { id: "content", label: "Content", icon: <Boxes size={14} />, n: count },
     { id: "console", label: "Console", icon: <SquareTerminal size={14} /> },
     { id: "agent", label: "Agent", icon: <Bot size={14} /> },
+    { id: "graph", label: "Mod graph", icon: <Waypoints size={14} /> },
+    { id: "diagnostics", label: "Diagnostics", icon: <Activity size={14} /> },
   ];
 
   return (
@@ -54,6 +60,8 @@ export function PackView({ pack }: { pack: Pack }) {
       {tab === "content" && <ContentTab pack={pack} />}
       {tab === "console" && <ConsoleTab pack={pack} />}
       {tab === "agent" && <AgentTab pack={pack} />}
+      {tab === "graph" && <GraphTab source={source} name={pack.name} />}
+      {tab === "diagnostics" && <DiagnosticsTab pack={pack} />}
     </>
   );
 }

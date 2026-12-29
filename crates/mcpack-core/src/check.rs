@@ -21,6 +21,12 @@ pub struct ModMeta {
     pub provides: Vec<String>,
     pub depends: BTreeMap<String, Vec<String>>,
     pub breaks: BTreeMap<String, Vec<String>>,
+    /// Works with these when they are present (fabric `recommends`/`suggests`, optional Forge dependencies).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub optional: BTreeMap<String, Vec<String>>,
+    /// Loads next to these but advises against it (fabric `conflicts`, NeoForge `discouraged`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub discouraged: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nested: Vec<ModMeta>,
     /// Which metadata it was read from: fabric | quilt | forge | neoforge | legacyforge.
@@ -47,7 +53,7 @@ pub struct ModSummary {
 }
 
 /// Ids provided by the platform rather than by mods.
-const BUILTIN: &[&str] = &[
+pub(crate) const BUILTIN: &[&str] = &[
     "minecraft", "java", "fabricloader", "fabric-loader", "quilt_loader", "quilt_base", "forge", "neoforge", "fml", "javafml",
     "lowcodefml", "mcp", "Forge", "FML",
 ];
@@ -73,11 +79,20 @@ fn parse_fabric(json: &serde_json::Value, file: &str) -> Option<ModMeta> {
     if let Some(p) = json.get("provides").and_then(|p| p.as_array()) {
         m.provides = p.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
     }
-    for (field, target) in [("depends", &mut m.depends), ("breaks", &mut m.breaks)] {
+    for (field, target) in [
+        ("depends", &mut m.depends),
+        ("breaks", &mut m.breaks),
+        ("conflicts", &mut m.discouraged),
+    ] {
         if let Some(obj) = json.get(field).and_then(|d| d.as_object()) {
             for (k, v) in obj {
                 target.insert(k.clone(), values(v));
             }
+        }
+    }
+    for field in ["recommends", "suggests"] {
+        for (k, v) in json.get(field).and_then(|d| d.as_object()).into_iter().flatten() {
+            m.optional.insert(k.clone(), values(v));
         }
     }
     Some(m)
@@ -105,10 +120,13 @@ fn parse_quilt(json: &serde_json::Value, file: &str) -> Option<ModMeta> {
                 if let Some(s) = d.as_str() {
                     target.insert(s.to_string(), vec!["*".into()]);
                 } else if let Some(id) = d.get("id").and_then(|i| i.as_str()) {
+                    let vers = d.get("versions").map(values).unwrap_or_else(|| vec!["*".into()]);
                     if d.get("optional").and_then(|o| o.as_bool()) == Some(true) {
+                        if field == "depends" {
+                            m.optional.insert(id.to_string(), vers);
+                        }
                         continue;
                     }
-                    let vers = d.get("versions").map(values).unwrap_or_else(|| vec!["*".into()]);
                     target.insert(id.to_string(), vers);
                 }
             }
@@ -172,6 +190,23 @@ fn manifest_version(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Option<String> 
         .find_map(|l| l.strip_prefix("Implementation-Version:").map(|v| v.trim().to_string()))
 }
 
+/// A jar that is only a wrapper: `FMLModType: LIBRARY` / `GAMELIBRARY`. FML loads the mods in its `META-INF/jarjar`.
+fn is_library_container(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> bool {
+    read_text(zip, "META-INF/MANIFEST.MF").is_some_and(|t| {
+        t.lines().filter_map(|l| l.strip_prefix("FMLModType:")).any(|v| matches!(v.trim(), "LIBRARY" | "GAMELIBRARY"))
+    })
+}
+
+/// Versions a dependency may match besides the real one. This is NeoForge's own table
+/// (`net.neoforged.fml.loading.VersionSupportMatrix`): on exactly 1.21.1, mods made for 1.21 load too.
+fn also_supported(dep: &str, loader: LoaderKind, minecraft: &str) -> &'static [&'static str] {
+    match (loader, minecraft, dep) {
+        (LoaderKind::NeoForge, "1.21.1", "minecraft") => &["1.21"],
+        (LoaderKind::NeoForge, "1.21.1", "neoforge") => &["21.0.166"],
+        _ => &[],
+    }
+}
+
 /// Forge / NeoForge `mods.toml`: every `[[mods]]` entry (the first is the jar's primary mod).
 fn parse_mods_toml(text: &str, file: &str, platform: &str, jar_version: Option<&str>) -> Vec<ModMeta> {
     let Ok(doc) = text.parse::<toml::Table>() else { return vec![] };
@@ -207,6 +242,12 @@ fn parse_mods_toml(text: &str, file: &str, platform: &str, jar_version: Option<&
                 (Some("incompatible"), _) => {
                     meta.breaks.insert(dep.to_string(), range);
                 }
+                (Some("discouraged"), _) => {
+                    meta.discouraged.insert(dep.to_string(), range);
+                }
+                (Some("optional"), _) | (None, Some(false)) => {
+                    meta.optional.insert(dep.to_string(), range);
+                }
                 _ => {}
             }
         }
@@ -239,6 +280,13 @@ fn parse_mcmod_info(text: &str, file: &str) -> Vec<ModMeta> {
                 let (dep, range) = d.split_once('@').unwrap_or((d, "*"));
                 meta.depends.insert(dep.to_string(), maven_range(range));
             }
+            // `dependencies` only orders loading in practice: many packs run without the mods it names.
+            for d in m.get("dependencies").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
+                let (dep, range) = d.split_once('@').unwrap_or((d, "*"));
+                if !dep.trim().is_empty() && !meta.depends.contains_key(dep) {
+                    meta.optional.insert(dep.to_string(), maven_range(range));
+                }
+            }
             Some(meta)
         })
         .collect()
@@ -262,6 +310,7 @@ pub fn read_jar_bytes(bytes: &[u8], file: &str, depth: u32, loader: LoaderKind) 
         Err(_) => return Ok(None),
     };
     let jar_version = manifest_version(&mut zip);
+    let container = is_library_container(&mut zip);
     let mut found: Vec<Vec<ModMeta>> = Vec::new();
     for (name, platform) in [
         ("fabric.mod.json", "fabric"),
@@ -325,6 +374,10 @@ pub fn read_jar_bytes(bytes: &[u8], file: &str, depth: u32, loader: LoaderKind) 
                 }
             }
             if let Ok(Some(mut m)) = read_jar_bytes(&buf, &format!("{file}!/{n}"), depth + 1, loader) {
+                // A wrapper jar is as good a NeoForge mod as the one it carries, whatever other metadata it has.
+                if container && loader == LoaderKind::NeoForge && m.platforms.iter().any(|p| p == "neoforge") && !meta.platforms.iter().any(|p| p == "neoforge") {
+                    meta.platforms.push("neoforge".into());
+                }
                 // Nested jars are libraries of the outer mod: their loader is the outer one's.
                 m.platforms.clear();
                 meta.nested.push(m);
@@ -464,7 +517,8 @@ pub fn check_mods(mods: &[ModMeta], minecraft: &str, java_major: Option<u32>, lo
                     }
                 }
                 Some(haves) => {
-                    let results: Vec<Option<bool>> = haves.iter().map(|h| version_matches(h, preds)).collect();
+                    let also = also_supported(dep, loader, minecraft).iter().copied();
+                    let results: Vec<Option<bool>> = haves.iter().map(String::as_str).chain(also).map(|h| version_matches(h, preds)).collect();
                     if results.iter().all(|r| *r == Some(false)) {
                         let have = best_version(haves);
                         let kind = if dep == "java" { "wrong_java" } else { "wrong_dependency_version" };
@@ -840,5 +894,50 @@ type="incompatible"
         let m = read_jar_bytes(&bytes, "jm.jar", 0, LoaderKind::Forge).unwrap().unwrap();
         assert_eq!((m.id.as_str(), m.platform.as_str()), ("journeymap", "legacyforge"));
         assert!(check_mods(&[m], "1.12.2", Some(8), LoaderKind::Forge, "14.23.5.2864").is_empty());
+    }
+
+    #[test]
+    fn neoforge_1_21_1_accepts_mods_for_1_21() {
+        let needs = |dep: &str, range: &str| ModMeta {
+            id: "jei".into(),
+            version: "1".into(),
+            depends: BTreeMap::from([(dep.to_string(), maven_range(range))]),
+            ..Default::default()
+        };
+        let kinds = |m: ModMeta, mc: &str, l: LoaderKind, lv: &str| check_mods(&[m], mc, Some(21), l, lv).into_iter().map(|p| p.kind.to_string()).collect::<Vec<_>>();
+        let bad = vec!["wrong_dependency_version".to_string()];
+        assert!(kinds(needs("minecraft", "[1.21, 1.21.1)"), "1.21.1", LoaderKind::NeoForge, "21.1.269").is_empty());
+        assert!(kinds(needs("neoforge", "[21.0,21.1)"), "1.21.1", LoaderKind::NeoForge, "21.1.269").is_empty());
+        // Nothing wider than NeoForge's table: other versions, other loaders and other game versions still fail.
+        assert_eq!(kinds(needs("minecraft", "[1.20.1,1.21)"), "1.21.1", LoaderKind::NeoForge, "21.1.269"), bad);
+        assert_eq!(kinds(needs("minecraft", "[1.21.2,)"), "1.21.1", LoaderKind::NeoForge, "21.1.269"), bad);
+        assert_eq!(kinds(needs("neoforge", "[21.2,)"), "1.21.1", LoaderKind::NeoForge, "21.1.269"), bad);
+        assert_eq!(kinds(needs("minecraft", "[1.21, 1.21.1)"), "1.21.2", LoaderKind::NeoForge, "21.2.1"), bad);
+        assert_eq!(kinds(needs("minecraft", "[1.21, 1.21.1)"), "1.21.1", LoaderKind::Forge, "52.0.1"), bad);
+    }
+
+    #[test]
+    fn neoforge_mod_in_a_library_wrapper() {
+        let info = r#"[{"modid":"mezz_config","name":"MezzConfig","version":"0.7.6"}]"#;
+        let inner = |meta: &str| jar(&[(meta, "[[mods]]\nmodId=\"mezz_config\"\nversion=\"0.7.6\"\n")]);
+        let outer = |manifest: &str, nested: &[u8]| {
+            let mut buf = Cursor::new(Vec::new());
+            let mut z = zip::ZipWriter::new(&mut buf);
+            for (name, data) in [("mcmod.info", info.as_bytes()), ("META-INF/MANIFEST.MF", manifest.as_bytes()), ("META-INF/jarjar/inner.jar", nested)] {
+                z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                std::io::Write::write_all(&mut z, data).unwrap();
+            }
+            z.finish().unwrap();
+            buf.into_inner()
+        };
+        let wrong_loader = |bytes: &[u8]| {
+            let m = read_jar_bytes(bytes, "mezz.jar", 0, LoaderKind::NeoForge).unwrap().unwrap();
+            check_mods(&[m], "1.21.1", Some(21), LoaderKind::NeoForge, "21.1.269").iter().any(|p| p.kind == "wrong_loader")
+        };
+        let lib = "Manifest-Version: 1.0\r\nFMLModType: GAMELIBRARY\r\n";
+        assert!(!wrong_loader(&outer(lib, &inner("META-INF/neoforge.mods.toml"))));
+        // Not a wrapper, or a wrapper round a mod for another loader: still wrong.
+        assert!(wrong_loader(&outer("Manifest-Version: 1.0\r\n", &inner("META-INF/neoforge.mods.toml"))));
+        assert!(wrong_loader(&outer(lib, &inner("META-INF/mods.toml"))));
     }
 }
