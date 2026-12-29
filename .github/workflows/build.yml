@@ -15,6 +15,11 @@ on:
 permissions:
   contents: read
 
+# Not PowerShell: it swallows `--` in arguments and carries on after a failed command.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
@@ -38,7 +43,6 @@ jobs:
         run: python scripts/version.py check
       - name: Tag matches the version
         if: github.ref_type == 'tag'
-        shell: bash
         run: test "v$(python scripts/version.py show)" = "$GITHUB_REF_NAME"
       - run: cargo test --workspace --locked
       - name: App types
@@ -66,7 +70,6 @@ jobs:
       - name: Command line tool
         run: cargo build --release --locked -p mcpack-mcp
       - name: Collect
-        shell: bash
         run: |
           v=$(python scripts/version.py show)
           mkdir out
