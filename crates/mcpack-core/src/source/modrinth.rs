@@ -1,12 +1,17 @@
 //! Modrinth API v2 client.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use futures::stream::StreamExt;
 use serde::Deserialize;
 
 use super::{DepRef, ResolvedVersion, SearchFilters, SearchHit, VersionSummary};
+use crate::config::GlobalConfig;
 use crate::error::{Error, Result};
 use crate::http::Http;
 use crate::meta::loader::LoaderKind;
-use crate::pack::schema::{Channel, ModKind, Source};
+use crate::pack::schema::{Channel, ModKind, ModSpec, Source};
 
 pub const API: &str = "https://api.modrinth.com/v2";
 
@@ -109,25 +114,109 @@ fn loader_filter(kind: ModKind, loader: LoaderKind, mc: &str) -> Vec<&'static st
     }
 }
 
+#[derive(Default)]
+struct Cache {
+    /// By id and by slug.
+    projects: HashMap<String, Project>,
+    versions: HashMap<String, Version>,
+    /// Answers of [`Modrinth::versions`] by what was asked.
+    lists: HashMap<String, Vec<Version>>,
+}
+
+/// Ids per batch request. They travel in the URL, which may be about 8 KB long.
+const BATCH: usize = 150;
+
 #[derive(Clone)]
 pub struct Modrinth {
     http: Http,
+    api: String,
+    cache: Arc<Mutex<Cache>>,
 }
 
 impl Modrinth {
-    pub fn new(http: Http) -> Self {
-        Self { http }
+    pub fn new(http: Http, cfg: &GlobalConfig) -> Self {
+        let api = cfg.modrinth_api.as_deref().unwrap_or(API).trim_end_matches('/').to_string();
+        Self { http, api, cache: Default::default() }
+    }
+
+    fn remember(&self, p: Project) {
+        let mut c = self.cache.lock().expect("modrinth cache");
+        if let Some(slug) = &p.slug {
+            c.projects.insert(slug.clone(), p.clone());
+        }
+        c.projects.insert(p.id.clone(), p);
+    }
+
+    /// Fetch exact versions and their projects in a few requests, so that resolving them needs none.
+    /// Modrinth answers 300 requests a minute; one by one, a large modpack takes more than that.
+    pub async fn prefetch(&self, version_ids: &[String]) -> Result<()> {
+        // Version numbers ("1.2.3") are no ids, and one of them makes Modrinth refuse the whole list.
+        let ids: Vec<&String> = version_ids.iter().filter(|v| v.len() == 8 && v.bytes().all(|b| b.is_ascii_alphanumeric())).collect();
+        let mut projects = Vec::new();
+        for chunk in ids.chunks(BATCH) {
+            let q = serde_json::to_string(chunk)?;
+            let found: Vec<Version> = self.http.json_with(&format!("{}/versions", self.api), |r| r.query(&[("ids", &q)])).await?;
+            let mut c = self.cache.lock().expect("modrinth cache");
+            for v in found {
+                projects.push(v.project_id.clone());
+                c.versions.insert(v.id.clone(), v);
+            }
+        }
+        projects.sort();
+        projects.dedup();
+        for chunk in projects.chunks(BATCH) {
+            let q = serde_json::to_string(chunk)?;
+            let found: Vec<Project> = self.http.json_with(&format!("{}/projects", self.api), |r| r.query(&[("ids", &q)])).await?;
+            found.into_iter().for_each(|p| self.remember(p));
+        }
+        Ok(())
+    }
+
+    /// Ask for the version lists of many projects at the same time, for [`resolve`](Self::resolve) to
+    /// find. What fails here is asked for again there, and reported then.
+    pub async fn prefetch_latest(&self, specs: impl Iterator<Item = &ModSpec>, mc: &str, loader: LoaderKind) {
+        let specs: Vec<(String, Option<ModKind>)> = specs.filter_map(|s| Some((s.id.clone()?, s.kind))).collect();
+        if specs.len() < 2 {
+            return;
+        }
+        for chunk in specs.chunks(BATCH) {
+            let ids: Vec<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
+            let q = serde_json::to_string(&ids).unwrap_or_default();
+            let found: Result<Vec<Project>> = self.http.json_with(&format!("{}/projects", self.api), |r| r.query(&[("ids", &q)])).await;
+            found.into_iter().flatten().for_each(|p| self.remember(p));
+        }
+        let lists = specs.iter().filter_map(|(id, kind)| {
+            let p = self.cache.lock().expect("modrinth cache").projects.get(id).cloned()?;
+            let kind = kind.or_else(|| kind_from_project_type(&p.project_type))?;
+            Some(async move { self.versions(&p.id, Some(mc), &loader_filter(kind, loader, mc)).await.map(drop) })
+        });
+        futures::stream::iter(lists.collect::<Vec<_>>()).buffer_unordered(8).collect::<Vec<_>>().await;
+    }
+
+    /// A version that [`prefetch`](Self::prefetch) found, and its project.
+    pub fn prefetched(&self, version_id: &str) -> Option<(Project, Version)> {
+        let c = self.cache.lock().expect("modrinth cache");
+        let v = c.versions.get(version_id)?;
+        Some((c.projects.get(&v.project_id)?.clone(), v.clone()))
     }
 
     pub async fn project(&self, id: &str) -> Result<Project> {
-        self.http.json(&format!("{API}/project/{}", enc(id))).await.map_err(|e| match e {
+        if let Some(p) = self.cache.lock().expect("modrinth cache").projects.get(id) {
+            return Ok(p.clone());
+        }
+        let p: Project = self.http.json(&format!("{}/project/{}", self.api, enc(id))).await.map_err(|e| match e {
             Error::HttpStatus { status: 404, .. } => Error::NotFound(format!("Modrinth project '{id}'")),
             other => other,
-        })
+        })?;
+        self.remember(p.clone());
+        Ok(p)
     }
 
     pub async fn version(&self, id: &str) -> Result<Version> {
-        self.http.json(&format!("{API}/version/{}", enc(id))).await.map_err(|e| match e {
+        if let Some(v) = self.cache.lock().expect("modrinth cache").versions.get(id) {
+            return Ok(v.clone());
+        }
+        self.http.json(&format!("{}/version/{}", self.api, enc(id))).await.map_err(|e| match e {
             Error::HttpStatus { status: 404, .. } => Error::NotFound(format!("Modrinth version '{id}'")),
             other => other,
         })
@@ -140,7 +229,7 @@ impl Modrinth {
         for chunk in hashes.chunks(500) {
             let body = serde_json::json!({ "hashes": chunk, "algorithm": "sha1" });
             let map: std::collections::HashMap<String, Version> =
-                self.http.post_json_with(&format!("{API}/version_files"), &body, |r| r).await?;
+                self.http.post_json_with(&format!("{}/version_files", self.api), &body, |r| r).await?;
             for (hash, v) in map {
                 if let Some(f) = v.files.into_iter().find(|f| f.hashes.sha1.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&hash))) {
                     out.insert(hash.to_ascii_lowercase(), f);
@@ -163,9 +252,13 @@ impl Modrinth {
         if let Some(mc) = mc {
             q.push(("game_versions", serde_json::to_string(&[mc])?));
         }
-        self.http
-            .json_with(&format!("{API}/project/{}/version", enc(project)), |r| r.query(&q))
-            .await
+        let key = format!("{project} {q:?}");
+        if let Some(v) = self.cache.lock().expect("modrinth cache").lists.get(&key) {
+            return Ok(v.clone());
+        }
+        let list: Vec<Version> = self.http.json_with(&format!("{}/project/{}/version", self.api, enc(project)), |r| r.query(&q)).await?;
+        self.cache.lock().expect("modrinth cache").lists.insert(key, list.clone());
+        Ok(list)
     }
 
     pub async fn search(&self, query: &str, f: &SearchFilters) -> Result<Vec<SearchHit>> {
@@ -187,7 +280,7 @@ impl Modrinth {
             ("facets", serde_json::to_string(&facets)?),
             ("limit", limit.to_string()),
         ];
-        let resp: SearchResp = self.http.json_with(&format!("{API}/search"), |r| r.query(&q)).await?;
+        let resp: SearchResp = self.http.json_with(&format!("{}/search", self.api), |r| r.query(&q)).await?;
         Ok(resp
             .hits
             .into_iter()
@@ -234,6 +327,7 @@ impl Modrinth {
     }
 
     /// Pick a version of `project` for (mc, loader). `version_spec` = latest | version number | version id.
+    #[allow(clippy::too_many_arguments)]
     pub async fn resolve(
         &self,
         id: &str,
@@ -253,6 +347,11 @@ impl Modrinth {
                     project.title, project.project_type
                 ))
             })?;
+        let pinned = self.cache.lock().expect("modrinth cache").versions.get(version_spec).filter(|v| v.project_id == project.id).cloned();
+        if let Some(v) = pinned {
+            warn_if_for_another_minecraft(&project, &v, mc, warnings);
+            return Ok(to_resolved(&project, kind, &v));
+        }
         let loaders = loader_filter(kind, loader, mc);
         let mut candidates = self.versions(&project.id, Some(mc), &loaders).await?;
         // With fallback loaders (Quilt → Fabric, NeoForge 1.20.1 → Forge), prefer builds for the
@@ -285,12 +384,7 @@ impl Modrinth {
                         .ok_or_else(|| Error::Resolve(format!("'{}' has no version '{version_spec}'", project.title)))?
                 }
             };
-            if !v.game_versions.iter().any(|g| g == mc) {
-                warnings.push(format!(
-                    "{} {} is pinned but does not list Minecraft {mc} (lists {:?})",
-                    project.title, v.version_number, v.game_versions
-                ));
-            }
+            warn_if_for_another_minecraft(&project, &v, mc, warnings);
             v
         };
         Ok(to_resolved(&project, kind, &chosen))
@@ -338,12 +432,30 @@ fn pick_latest(vs: &[Version], channel: Option<Channel>, warnings: &mut Vec<Stri
     Some(v)
 }
 
+fn warn_if_for_another_minecraft(p: &Project, v: &Version, mc: &str, warnings: &mut Vec<String>) {
+    // A short list: some projects support fifty versions.
+    if !v.game_versions.iter().any(|g| g == mc) {
+        let n = v.game_versions.len();
+        let list = v.game_versions.iter().skip(n.saturating_sub(4)).cloned().collect::<Vec<_>>().join(", ");
+        warnings.push(format!("{} {} is pinned but does not list Minecraft {mc} (it is for {}{list})", p.title, v.version_number, if n > 4 { "…, " } else { "" }));
+    }
+}
+
 fn primary_file(v: &Version) -> Option<&VFile> {
     v.files.iter().find(|f| f.primary).or_else(|| v.files.first())
 }
 
-fn to_resolved(p: &Project, kind: ModKind, v: &Version) -> ResolvedVersion {
-    let f = primary_file(v);
+pub fn to_resolved(p: &Project, kind: ModKind, v: &Version) -> ResolvedVersion {
+    resolved_file(p, kind, v, primary_file(v))
+}
+
+/// The file with this hash, for versions that have several.
+pub fn to_resolved_by_sha1(p: &Project, kind: ModKind, v: &Version, sha1: &str) -> Option<ResolvedVersion> {
+    let f = v.files.iter().find(|f| f.hashes.sha1.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(sha1)))?;
+    Some(resolved_file(p, kind, v, Some(f)))
+}
+
+fn resolved_file(p: &Project, kind: ModKind, v: &Version, f: Option<&VFile>) -> ResolvedVersion {
     let mut required = Vec::new();
     let mut optional = Vec::new();
     let mut incompatible = Vec::new();
@@ -383,6 +495,41 @@ fn to_resolved(p: &Project, kind: ModKind, v: &Version) -> ResolvedVersion {
 
 fn enc(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c.to_string() } else { format!("%{:02X}", c as u32) })
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') => c.to_string(),
+            c => c.encode_utf8(&mut [0; 4]).bytes().map(|b| format!("%{b:02X}")).collect(),
+        })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_encoding() {
+        assert_eq!(enc("fabric-api_1.0"), "fabric-api_1.0");
+        assert_eq!(enc("a b/ü"), "a%20b%2F%C3%BC");
+    }
+
+    #[test]
+    fn a_version_can_have_several_files() {
+        let v: Version = serde_json::from_value(serde_json::json!({
+            "id": "abcdefgh", "project_id": "p", "version_number": "1", "version_type": "release", "game_versions": ["1.20.1"],
+            "files": [
+                {"hashes": {"sha1": "AA"}, "url": "https://x/a.jar", "filename": "a.jar", "primary": true},
+                {"hashes": {"sha1": "bb"}, "url": "https://x/b.jar", "filename": "b.jar"},
+            ],
+        }))
+        .unwrap();
+        let p = Project { id: "p".into(), slug: None, title: "P".into(), project_type: "mod".into(), description: String::new() };
+        assert_eq!(to_resolved(&p, ModKind::Mod, &v).filename, "a.jar");
+        assert_eq!(to_resolved_by_sha1(&p, ModKind::Mod, &v, "BB").unwrap().filename, "b.jar");
+        assert!(to_resolved_by_sha1(&p, ModKind::Mod, &v, "cc").is_none());
+        let mut w = Vec::new();
+        warn_if_for_another_minecraft(&p, &v, "1.20.1", &mut w);
+        assert!(w.is_empty());
+        warn_if_for_another_minecraft(&p, &v, "1.21", &mut w);
+        assert!(w[0].contains("it is for 1.20.1"), "{}", w[0]);
+    }
 }

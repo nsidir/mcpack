@@ -106,7 +106,7 @@ impl<'a> Blamer<'a> {
 
     fn jar(&self, source: &str) -> Option<&'a str> {
         // `union:/C:/pack/mods/create-1.jar%23123!/`, `file:/…/my%20mod.jar`, `jar:file:/a.jar!/META-INF/jarjar/b.jar!/`
-        let plain = source.replace("%20", " ").replace("%5B", "[").replace("%5D", "]").replace("%2B", "+").replace("%27", "'");
+        let plain = crate::util::percent_decode(source);
         let mut found = None;
         for part in plain.split(['/', '\\', '!']) {
             if let Some(i) = part.rfind(".jar") {

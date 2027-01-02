@@ -3,22 +3,32 @@ import {
   type ActivityEvent,
   type AgentStatus,
   backend,
+  type BackendEvent,
   type BackendInfo,
   BackendError,
+  type CheckReport,
   type ContentEntry,
+  type DoctorReport,
   type GlobalConfig,
   type GraphSource,
+  type ImportResult,
   type InstanceState,
   type LogLine,
+  type LogPart,
+  type ManualFile,
   type ModGraph,
   type Pack,
+  type PackDetails,
+  parseLog,
+  type RepairReport,
   type WatchEvent,
+  type Work,
 } from "./api";
 
 export type View = "pack" | "inspect" | "activity" | "settings";
 export type PackTab = "overview" | "content" | "console" | "agent" | "graph" | "diagnostics";
 export type Theme = "system" | "dark" | "light";
-export type Dialog = null | "palette" | "add-content" | "new-pack" | "export-pack" | "versions" | "delete-pack";
+export type Dialog = null | "palette" | "add-content" | "new-pack" | "export-pack" | "versions" | "delete-pack" | "missing-files" | "imported";
 
 export interface Toast {
   id: number;
@@ -41,10 +51,26 @@ export interface Shot {
   t: number;
 }
 
-const MAX_LOG = 2000;
-const MAX_WATCH = 40;
+/** The console of a pack: the log of its last game. */
+export interface GameLog {
+  session: string;
+  lines: LogLine[];
+}
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : /(s|x|z|ch|sh)$/.test(word) ? "es" : "s"}`;
+/** What looking a pack over brought up, by the last of these that was asked for. */
+export interface Health {
+  busy?: "check" | "doctor" | "repair";
+  check?: CheckReport;
+  doctor?: DoctorReport;
+  repair?: RepairReport;
+}
+
+const MAX_LOG = 3000;
+const MAX_WATCH = 40;
+const MAX_ACTIVITY = 500;
+
+export const plural = (n: number, word: string) =>
+  `${n} ${n === 1 ? word : /[^aeiou]y$/.test(word) ? `${word.slice(0, -1)}ies` : `${word}${/(s|x|z|ch|sh)$/.test(word) ? "es" : "s"}`}`;
 
 /** One-line summary of a watcher event (the change feed and toasts use it). */
 export function describeWatch(e: WatchEvent): string {
@@ -106,16 +132,29 @@ const save = (key: string, value: unknown) => {
 
 interface State {
   ready: boolean;
+  /** Why the launcher could not start. */
+  startError: string | null;
   info: BackendInfo | null;
   packs: Pack[];
   packId: string | null;
+  /** The profile chosen for each pack. */
+  profiles: Record<string, string | undefined>;
   view: View;
   tab: PackTab;
   theme: Theme;
   dialog: Dialog;
   content: Record<string, ContentEntry[] | undefined>;
+  memory: Record<string, PackDetails["memory"] | undefined>;
+  /** Newer versions by entry key, once somebody looked for them. */
+  updates: Record<string, Record<string, string> | undefined>;
   instances: Record<string, InstanceState | undefined>;
-  logs: Record<string, LogLine[] | undefined>;
+  /** What the last launch had to note, and why it failed. */
+  notes: Record<string, string[] | undefined>;
+  failed: Record<string, string | undefined>;
+  health: Record<string, Health | undefined>;
+  /** Calls that take a while. */
+  work: Record<string, Work | undefined>;
+  logs: Record<string, GameLog | undefined>;
   agent: Record<string, AgentStatus | null | undefined>;
   /** Hot-reload watcher events per pack, newest first. */
   watchEvents: Record<string, WatchEvent[] | undefined>;
@@ -133,13 +172,16 @@ interface State {
   loadGraph(source: GraphSource, refresh?: boolean): Promise<void>;
   inspect(path: string): void;
   showInGraph(mod: string): void;
-  /** A modpack import is in flight. */
-  importing: boolean;
+  /** The modpack that is being imported, and how it went the last time. */
+  importing: { name: string; work?: Work } | null;
+  imported: ImportResult | null;
+  /** Files that only a person can download, which keep a pack from starting (dialog "missing-files"). */
+  missing: { packId: string; files: ManualFile[] } | null;
   /** Installed entry whose version is being chosen (dialog "versions"). */
   versionTarget: ContentEntry | null;
   pickVersion(entry: ContentEntry): void;
 
-  init(): Promise<void>;
+  start(): Promise<void>;
   selectPack(id: string): void;
   setView(v: View): void;
   setTab(t: PackTab): void;
@@ -148,9 +190,14 @@ interface State {
   toast(kind: Toast["kind"], text: string, code?: string): void;
   dismiss(id: number): void;
   clearLogs(packId: string): void;
+  /** Fetch the log of the last game, for a console that was not open while it ran. */
+  loadLog(packId: string): Promise<void>;
   loadContent(packId: string): Promise<void>;
-  saveConfig(cfg: GlobalConfig): Promise<void>;
-  /** Run a backend action; failures surface as a toast with the stable error code. */
+  loadConfig(): Promise<void>;
+  saveConfig(patch: Partial<GlobalConfig>): Promise<void>;
+  /** Show a failure as a toast with its stable error code. */
+  report(err: unknown): void;
+  /** Run a backend action; failures are reported. */
   run<T>(action: Promise<T>, ok?: string): Promise<T | undefined>;
   runCommand(packId: string, command: string): Promise<void>;
   screenshot(packId: string): Promise<void>;
@@ -158,20 +205,46 @@ interface State {
 
 export const sourceKey = (s: GraphSource) => ("path" in s ? s.path : `${s.pack}|${s.profile}`);
 
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** Add lines to a console. Each game begins a new one. */
+function appendLog(log: GameLog | undefined, part: LogPart): GameLog {
+  const old = log?.session === part.session ? log.lines : [];
+  const last = old.at(-1);
+  const lines = [...old, ...parseLog(last ? part.lines.filter((l) => l.seq > last.id) : part.lines, part.t, last)];
+  return { session: part.session, lines: lines.length > MAX_LOG ? lines.slice(-MAX_LOG) : lines };
+}
+
+/** The newer versions that are still newer after the content has changed. */
+function stillNewer(updates: Record<string, string> | undefined, content: ContentEntry[]) {
+  if (!updates) return undefined;
+  const has = new Map(content.map((c) => [c.key, c.version]));
+  return Object.fromEntries(Object.entries(updates).filter(([key, to]) => has.has(key) && has.get(key) !== to));
+}
+
 let toastId = 0;
 let replId = 0;
+let subscription: Promise<void> | null = null;
 
 export const useStore = create<State>((set, get) => ({
   ready: false,
+  startError: null,
   info: null,
   packs: [],
   packId: saved<string | null>("pack", null),
+  profiles: saved<Record<string, string>>("profiles", {}),
   view: "pack",
   tab: saved<PackTab>("tab", "overview"),
   theme: saved<Theme>("theme", "system"),
   dialog: null,
   content: {},
+  memory: {},
+  updates: {},
   instances: {},
+  notes: {},
+  failed: {},
+  health: {},
+  work: {},
   logs: {},
   agent: {},
   watchEvents: {},
@@ -180,76 +253,41 @@ export const useStore = create<State>((set, get) => ({
   activity: [],
   config: null,
   toasts: [],
-  importing: false,
+  importing: null,
+  imported: null,
+  missing: null,
   graphs: {},
   inspecting: null,
   graphFocus: null,
   versionTarget: null,
   pickVersion: (entry) => set({ versionTarget: entry, dialog: "versions" }),
 
-  async init() {
-    backend.subscribe((e) => {
-      switch (e.type) {
-        case "packs":
-          set({ packs: e.packs });
-          break;
-        case "content":
-          set((s) => ({ content: { ...s.content, [e.packId]: e.content } }));
-          break;
-        case "instance":
-          set((s) => ({ instances: { ...s.instances, [e.packId]: e.state } }));
-          break;
-        case "watch": {
-          set((s) => {
-            const list = s.watchEvents[e.packId] ?? [];
-            // The outcome replaces its own "applying" entry (seq restarts with each watch).
-            const i = list.findIndex((x) => x.seq === e.event.seq && x.action === "applying");
-            const next = i >= 0 ? list.map((x, j) => (j === i ? e.event : x)) : [e.event, ...list];
-            return { watchEvents: { ...s.watchEvents, [e.packId]: next.slice(0, MAX_WATCH) } };
-          });
-          const note = watchToast(e.event);
-          if (note) get().toast(note.kind, note.text);
-          break;
-        }
-        case "agent":
-          set((s) => ({ agent: { ...s.agent, [e.packId]: e.status } }));
-          break;
-        case "log":
-          set((s) => {
-            const next = [...(s.logs[e.packId] ?? []), ...e.lines];
-            return { logs: { ...s.logs, [e.packId]: next.length > MAX_LOG ? next.slice(-MAX_LOG) : next } };
-          });
-          break;
-        case "activity":
-          set((s) => {
-            const i = s.activity.findIndex((a) => a.id === e.event.id);
-            const activity = i >= 0 ? s.activity.map((a) => (a.id === e.event.id ? e.event : a)) : [e.event, ...s.activity];
-            return { activity };
-          });
-          break;
-      }
-    });
+  async start() {
+    set({ startError: null });
+    try {
+      // Events first: what happens while the rest is loading must not be missed.
+      await (subscription ??= backend.subscribe((e) => onEvent(e)));
+      const [info, packs] = await Promise.all([backend.info(), backend.listPacks()]);
+      const current = get().packId;
+      const packId = packs.some((p) => p.id === current) ? current : (packs[0]?.id ?? null);
+      set({ ready: true, info, packs, packId });
+      if (packId) void get().loadContent(packId);
+    } catch (err) {
+      if (!get().info) subscription = null;
+      set({ ready: true, startError: message(err) });
+      return;
+    }
     // Games that were already running before this window opened (started earlier, by the CLI or by
     // an agent). Events that arrived in the meantime are newer, so they win.
     void backend
       .instances()
       .then((snapshot) => set((s) => ({ instances: { ...snapshot, ...s.instances } })))
-      .catch(() => undefined);
-    try {
-      const [info, packs, activity, config] = await Promise.all([
-        backend.info(),
-        backend.listPacks(),
-        backend.activity(),
-        backend.getConfig(),
-      ]);
-      const current = get().packId;
-      const packId = packs.some((p) => p.id === current) ? current : (packs[0]?.id ?? null);
-      set({ ready: true, info, packs, activity, config, packId });
-      if (packId) void get().loadContent(packId);
-    } catch (err) {
-      set({ ready: true });
-      get().toast("error", err instanceof Error ? err.message : String(err));
-    }
+      .catch(get().report);
+    void backend
+      .activity()
+      .then((old) => set((s) => ({ activity: [...s.activity, ...old.filter((o) => !s.activity.some((a) => a.id === o.id))].slice(0, MAX_ACTIVITY) })))
+      .catch(get().report);
+    void get().loadConfig();
   },
 
   selectPack(id) {
@@ -277,7 +315,7 @@ export const useStore = create<State>((set, get) => ({
     try {
       put({ graph: await backend.graph(source, refresh), loading: false });
     } catch (err) {
-      put({ graph: now?.graph, loading: false, error: err instanceof Error ? err.message : String(err) });
+      put({ graph: now?.graph, loading: false, error: message(err) });
     }
   },
   inspect(path) {
@@ -296,22 +334,50 @@ export const useStore = create<State>((set, get) => ({
   },
   dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
-  clearLogs: (packId) => set((s) => ({ logs: { ...s.logs, [packId]: [] } })),
+  clearLogs: (packId) => set((s) => ({ logs: { ...s.logs, [packId]: s.logs[packId] && { ...s.logs[packId], lines: [] } } })),
 
-  async loadContent(packId) {
-    const content = await get().run(backend.content(packId));
-    if (content) set((s) => ({ content: { ...s.content, [packId]: content } }));
+  async loadLog(packId) {
+    const part = await backend.lastLog(packId).catch(() => null);
+    if (!part) return;
+    set((s) => {
+      const now = s.logs[packId];
+      const log = appendLog(undefined, part);
+      const end = log.lines.at(-1)?.id ?? -1;
+      // Lines that came by themselves while these were fetched.
+      if (now?.session === part.session) log.lines.push(...now.lines.filter((l) => l.id > end));
+      return { logs: { ...s.logs, [packId]: log } };
+    });
   },
 
-  async saveConfig(cfg) {
+  async loadContent(packId) {
+    if (get().packs.find((p) => p.id === packId)?.error) return;
+    const details = await get().run(backend.details(packId));
+    if (details) setDetails(packId, details);
+  },
+
+  async loadConfig() {
+    const config = await get().run(backend.getConfig());
+    if (config) set({ config });
+  },
+
+  async saveConfig(patch) {
     const prev = get().config;
-    set({ config: cfg });
+    if (!prev) return;
+    set({ config: { ...prev, ...patch } });
     try {
-      await backend.saveConfig(cfg);
+      await backend.saveConfig(patch);
+      // What is used now: an environment variable may have the last word.
+      set({ config: await backend.getConfig() });
     } catch (err) {
       set({ config: prev });
-      get().toast("error", err instanceof Error ? err.message : String(err));
+      get().report(err);
     }
+  },
+
+  report(err) {
+    // Cancelling is what was asked for.
+    if (err instanceof BackendError && err.code === "cancelled") return;
+    get().toast("error", message(err), err instanceof BackendError ? err.code : undefined);
   },
 
   async run(action, ok) {
@@ -320,8 +386,7 @@ export const useStore = create<State>((set, get) => ({
       if (ok) get().toast("ok", ok);
       return r;
     } catch (err) {
-      if (err instanceof BackendError) get().toast("error", err.message, err.code);
-      else get().toast("error", err instanceof Error ? err.message : String(err));
+      get().report(err);
       return undefined;
     }
   },
@@ -337,26 +402,90 @@ export const useStore = create<State>((set, get) => ({
       const r = await backend.agent<{ output: string[] }>(packId, "command", { command });
       patch({ output: r.output, pending: false });
     } catch (err) {
-      patch({ output: [err instanceof Error ? err.message : String(err)], error: true, pending: false });
+      patch({ output: [message(err)], error: true, pending: false });
     }
   },
 
   async screenshot(packId) {
-    const r = await get().run(backend.agent<{ path: string; image?: string }>(packId, "screenshot", {}));
+    const r = await get().run(backend.screenshot(packId));
     if (r) set((s) => ({ shots: { ...s.shots, [packId]: { ...r, t: Date.now() } } }));
   },
 }));
+
+function setDetails(packId: string, { content, memory }: PackDetails) {
+  useStore.setState((s) => ({
+    content: { ...s.content, [packId]: content },
+    memory: { ...s.memory, [packId]: memory },
+    updates: { ...s.updates, [packId]: stillNewer(s.updates[packId], content) },
+  }));
+}
+
+function onEvent(e: BackendEvent) {
+  const set = useStore.setState;
+  switch (e.type) {
+    case "packs":
+      set((s) => ({ packs: e.packs, packId: e.packs.some((p) => p.id === s.packId) ? s.packId : (e.packs[0]?.id ?? null) }));
+      break;
+    case "content":
+      setDetails(e.packId, e.details);
+      // What a check found may be over now.
+      set((s) => ({ health: { ...s.health, [e.packId]: s.health[e.packId]?.busy ? s.health[e.packId] : undefined } }));
+      break;
+    case "instance":
+      set((s) => ({ instances: { ...s.instances, [e.packId]: e.state } }));
+      break;
+    case "work":
+      set((s) => {
+        const work = e.work ?? undefined;
+        if (work?.tool.startsWith("import_")) return { importing: s.importing && { ...s.importing, work } };
+        return { work: { ...s.work, [e.packId]: work } };
+      });
+      break;
+    case "watch": {
+      set((s) => {
+        const list = s.watchEvents[e.packId] ?? [];
+        // The outcome replaces its own "applying" entry (seq restarts with each watch).
+        const i = list.findIndex((x) => x.seq === e.event.seq && x.action === "applying");
+        const next = i >= 0 ? list.map((x, j) => (j === i ? e.event : x)) : [e.event, ...list];
+        return { watchEvents: { ...s.watchEvents, [e.packId]: next.slice(0, MAX_WATCH) } };
+      });
+      const note = watchToast(e.event);
+      if (note) useStore.getState().toast(note.kind, note.text);
+      break;
+    }
+    case "agent":
+      set((s) => ({ agent: { ...s.agent, [e.packId]: e.status } }));
+      break;
+    case "log":
+      set((s) => ({ logs: { ...s.logs, [e.packId]: appendLog(s.logs[e.packId], e) } }));
+      break;
+    case "activity":
+      set((s) => {
+        const known = s.activity.some((a) => a.id === e.event.id);
+        return { activity: known ? s.activity.map((a) => (a.id === e.event.id ? e.event : a)) : [e.event, ...s.activity].slice(0, MAX_ACTIVITY) };
+      });
+      break;
+  }
+}
 
 export const usePack = () => useStore((s) => s.packs.find((p) => p.id === s.packId) ?? null);
 
 // ---- shared actions (used by buttons, the command palette and keyboard shortcuts)
 
-export function profileOf(pack: Pack): string {
-  return useStore.getState().instances[pack.id]?.profile ?? pack.profiles[0];
+function pickProfile(s: State, pack: Pack): string {
+  const game = s.instances[pack.id];
+  if (game && isActive(game)) return game.profile;
+  const chosen = s.profiles[pack.id] ?? game?.profile;
+  return chosen && pack.profiles.includes(chosen) ? chosen : pack.profiles[0];
 }
 
+/** The profile of the running game, or the one that Launch would start. */
+export const profileOf = (pack: Pack) => pickProfile(useStore.getState(), pack);
+export const useProfile = (pack: Pack) => useStore((s) => pickProfile(s, pack));
+
 export function setProfile(pack: Pack, profile: string) {
-  useStore.setState((s) => ({ instances: { ...s.instances, [pack.id]: { status: "stopped", ...s.instances[pack.id], profile } } }));
+  useStore.setState((s) => ({ profiles: { ...s.profiles, [pack.id]: profile } }));
+  save("profiles", useStore.getState().profiles);
 }
 
 export const isActive = (i?: InstanceState) => i?.status === "running" || i?.status === "preparing" || i?.status === "stopping";
@@ -377,35 +506,53 @@ export function stateLabel(i?: InstanceState): string {
   }
 }
 
-const setInstance = (packId: string, state: InstanceState) => useStore.setState((s) => ({ instances: { ...s.instances, [packId]: state } }));
+const setInstance = (packId: string, state: InstanceState | undefined) => useStore.setState((s) => ({ instances: { ...s.instances, [packId]: state } }));
 
-export async function launch(pack: Pack) {
+/** A launch is over: keep what it had to say, and help with files that are missing. */
+function launched(pack: Pack, outcome: { notes?: string[]; error?: unknown }) {
+  const { error, notes } = outcome;
   const s = useStore.getState();
-  if (isActive(s.instances[pack.id])) return;
+  const files = error instanceof BackendError && error.code === "manual_download" ? error.files : undefined;
+  const cancelled = error instanceof BackendError && error.code === "cancelled";
+  useStore.setState((s) => ({
+    notes: { ...s.notes, [pack.id]: notes?.length ? notes : undefined },
+    failed: { ...s.failed, [pack.id]: error && !files && !cancelled ? message(error) : undefined },
+  }));
+  if (files?.length) useStore.setState({ missing: { packId: pack.id, files }, dialog: "missing-files" });
+  else if (error) s.report(error);
+}
+
+export async function launch(pack: Pack, allowMissing = false) {
+  const s = useStore.getState();
+  const before = s.instances[pack.id];
+  if (pack.error || isActive(before)) return;
   const profile = profileOf(pack);
   // Show "Launching" right away; the backend's progress events take over from here.
   setInstance(pack.id, { status: "preparing", profile, phase: "resolve", detail: "Preparing to launch" });
+  launched(pack, {});
   try {
-    await backend.launch(pack.id, profile);
+    launched(pack, { notes: await backend.launch(pack.id, profile, allowMissing) });
   } catch (err) {
     const cur = useStore.getState().instances[pack.id];
-    if (cur?.status === "preparing" && cur.pid == null) setInstance(pack.id, { status: "stopped", profile });
-    if (err instanceof BackendError) s.toast("error", err.message, err.code);
-    else s.toast("error", err instanceof Error ? err.message : String(err));
+    if (cur?.status === "preparing" && cur.pid == null) setInstance(pack.id, before && { ...before, status: before.status === "crashed" ? "crashed" : "stopped" });
+    launched(pack, { error: err });
   }
 }
 
-export async function stop(pack: Pack) {
+/** Let the game save and close, or cancel the launch. `now`: end it at once. */
+export async function stop(pack: Pack, now = false) {
   const s = useStore.getState();
-  const prev = s.instances[pack.id];
-  if (!prev || prev.status === "stopping") return;
-  setInstance(pack.id, { ...prev, status: "stopping" });
+  const before = s.instances[pack.id];
+  if (!before || !isActive(before) || (before.status === "stopping" && !now)) return;
+  if (before.pid != null) setInstance(pack.id, { ...before, status: "stopping" });
   try {
-    await backend.stop(pack.id);
+    await backend.stop(pack.id, now);
   } catch (err) {
-    if (useStore.getState().instances[pack.id]?.status === "stopping") setInstance(pack.id, prev);
-    if (err instanceof BackendError) s.toast("error", err.message, err.code);
-    else s.toast("error", err instanceof Error ? err.message : String(err));
+    const cur = useStore.getState().instances[pack.id];
+    // It ended by itself in the meantime.
+    if (!isActive(cur)) return;
+    if (cur?.status === "stopping" && !now) setInstance(pack.id, before);
+    s.report(err);
   }
 }
 
@@ -415,15 +562,49 @@ export async function importPack() {
   if (s.importing) return;
   const file = await s.run(backend.pickImportFile());
   if (!file) return;
-  useStore.setState({ importing: true });
-  s.toast("info", `Importing ${file.split(/[\\/]/).pop()}…`);
+  const name = file.split(/[\\/]/).pop()!.replace(/\.(zip|mrpack)$/i, "");
+  useStore.setState({ importing: { name } });
   const r = await s.run(backend.importPack(file));
-  useStore.setState({ importing: false });
+  useStore.setState({ importing: null });
   if (!r) return;
   useStore.setState((st) => ({ packs: st.packs.some((p) => p.id === r.pack.id) ? st.packs : [...st.packs, r.pack] }));
   s.selectPack(r.pack.id);
-  s.toast("ok", `Imported ${r.pack.name}`);
-  if (r.warnings.length) s.toast("info", r.warnings.length === 1 ? r.warnings[0] : `${r.warnings[0]} (+${r.warnings.length - 1} more warnings, see Activity)`);
+  if (r.ready && !r.warnings.length) s.toast("ok", `Imported ${r.pack.name}: ${plural(r.mods, "mod")}, ready to play`);
+  else useStore.setState({ imported: r, dialog: "imported" });
+}
+
+/** To the place where the CurseForge key is entered. */
+export function enterKey() {
+  useStore.setState({ view: "settings", dialog: null });
+  setTimeout(() => document.getElementById("s-cf")?.focus(), 50);
+}
+
+/** Look for newer compatible versions. */
+export async function checkUpdates(pack: Pack) {
+  const s = useStore.getState();
+  const list = await s.run(backend.checkUpdates(pack.id));
+  if (!list) return;
+  const found = Object.fromEntries(list.filter((u) => u.to).map((u) => [u.key, u.to!]));
+  useStore.setState((st) => ({ updates: { ...st.updates, [pack.id]: found } }));
+  if (Object.keys(found).length) return;
+  const pinned = (useStore.getState().content[pack.id] ?? []).filter((c) => c.pinned).length;
+  if (pinned) s.toast("info", `No updates. ${plural(pinned, "entry")} ${pinned === 1 ? "has" : "have"} a version set in the pack; click a version to change it.`);
+  else s.toast("ok", `${pack.name} is up to date`);
+}
+
+/** Look a pack over, fix what can be fixed, or replace damaged files. The result is shown under Diagnostics. */
+export async function examine(pack: Pack, what: NonNullable<Health["busy"]>) {
+  const s = useStore.getState();
+  if (s.health[pack.id]?.busy || pack.error) return;
+  const put = (h: Health) => useStore.setState((st) => ({ health: { ...st.health, [pack.id]: h } }));
+  const profile = profileOf(pack);
+  s.setTab("diagnostics");
+  put({ busy: what });
+  put(
+    what === "check" ? { check: await s.run(backend.check(pack.id, profile)) }
+    : what === "doctor" ? { doctor: await s.run(backend.doctor(pack.id, profile)) }
+    : { repair: await s.run(backend.repair(pack.id, profile)) },
+  );
 }
 
 /** The latest watcher outcome says a restart is needed and the current session predates it. */
@@ -436,11 +617,14 @@ export function pendingRestart(events: WatchEvent[] | undefined, instance: Insta
 
 /** Restart the running game with re-synced files, rejoining the current world. */
 export async function restartGame(pack: Pack) {
-  const s = useStore.getState();
-  const prev = s.instances[pack.id];
-  if (prev) setInstance(pack.id, { ...prev, status: "stopping" });
-  const ok = await s.run(backend.restart(pack.id, prev?.profile ?? profileOf(pack)).then(() => true));
-  if (!ok && prev && useStore.getState().instances[pack.id]?.status === "stopping") setInstance(pack.id, prev);
+  const before = useStore.getState().instances[pack.id];
+  if (before) setInstance(pack.id, { ...before, status: "stopping" });
+  try {
+    launched(pack, { notes: await backend.restart(pack.id, before?.profile ?? profileOf(pack)) });
+  } catch (err) {
+    if (before && useStore.getState().instances[pack.id]?.status === "stopping") setInstance(pack.id, before);
+    launched(pack, { error: err });
+  }
 }
 
 export function agentAction(pack: Pack, method: string, params: Record<string, unknown> = {}, ok?: string) {
@@ -461,17 +645,20 @@ export async function deletePack(pack: Pack, files: boolean): Promise<boolean> {
   try {
     await backend.deletePack(pack.id, files);
   } catch (err) {
-    if (err instanceof BackendError) s.toast("error", err.message, err.code);
-    else s.toast("error", err instanceof Error ? err.message : String(err));
+    s.report(err);
     return false;
   }
+  const gone = <T,>({ [pack.id]: _, ...rest }: Record<string, T>) => rest;
   useStore.setState((st) => {
     const packs = st.packs.filter((p) => p.id !== pack.id);
-    const { [pack.id]: _c, ...content } = st.content;
-    const { [pack.id]: _i, ...instances } = st.instances;
-    const { [pack.id]: _l, ...logs } = st.logs;
-    return { packs, content, instances, logs, packId: st.packId === pack.id ? (packs[0]?.id ?? null) : st.packId };
+    return {
+      packs, packId: st.packId === pack.id ? (packs[0]?.id ?? null) : st.packId,
+      content: gone(st.content), memory: gone(st.memory), updates: gone(st.updates), instances: gone(st.instances), profiles: gone(st.profiles),
+      notes: gone(st.notes), failed: gone(st.failed), health: gone(st.health), work: gone(st.work), logs: gone(st.logs),
+      agent: gone(st.agent), watchEvents: gone(st.watchEvents), repl: gone(st.repl), shots: gone(st.shots),
+    };
   });
+  save("profiles", useStore.getState().profiles);
   const next = useStore.getState().packId;
   if (next) useStore.getState().selectPack(next);
   s.toast("ok", files ? `Deleted ${pack.name}` : `Removed ${pack.name} from the launcher`);
@@ -488,7 +675,7 @@ export function pageUrl(item: { slug: string; kind: string; source: string }): s
   return null;
 }
 
-export function openFolder(pack: Pack, what: "instance" | "pack" = "instance") {
+export function openFolder(pack: Pack, what: "instance" | "pack" | "manual" = "instance") {
   void useStore.getState().run(backend.openFolder(pack.id, profileOf(pack), what));
 }
 

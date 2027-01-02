@@ -3,6 +3,10 @@
 #   python scripts/version.py bump minor && git commit -am "…" && git tag v0.7.0 && git push origin main v0.7.0
 #
 # Look the draft over under Releases, then publish it. "Run workflow" builds without releasing.
+#
+# CurseForge only answers programs with an API key (free: https://console.curseforge.com). Released builds take
+# theirs from the repository secret MCPACK_CURSEFORGE_API_KEY (Settings > Secrets and variables > Actions).
+# Without it, everybody has to enter a key of their own before CurseForge packs work.
 name: build
 
 on:
@@ -45,12 +49,16 @@ jobs:
         if: github.ref_type == 'tag'
         run: test "v$(python scripts/version.py show)" = "$GITHUB_REF_NAME"
       - run: cargo test --workspace --locked
-      - name: App types
+      - name: App types and bundle
         working-directory: app
         run: |
           npm install --global pnpm@8
           pnpm install --frozen-lockfile
-          pnpm exec tsc --noEmit
+          pnpm build
+      # On Linux it needs the WebKitGTK development files.
+      - name: App shell
+        if: runner.os == 'Windows'
+        run: cargo test --manifest-path app/src-tauri/Cargo.toml --locked
 
   windows:
     if: github.event_name != 'pull_request' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
@@ -63,11 +71,16 @@ jobs:
           node-version: 24
       - name: Desktop app
         working-directory: app
+        env:
+          MCPACK_CURSEFORGE_API_KEY: ${{ secrets.MCPACK_CURSEFORGE_API_KEY }}
         run: |
+          [ -n "$MCPACK_CURSEFORGE_API_KEY" ] || echo "::warning title=No CurseForge key::The secret MCPACK_CURSEFORGE_API_KEY is not set: in this build, CurseForge packs only work after the player entered a key."
           npm install --global pnpm@8
           pnpm install --frozen-lockfile
           pnpm exec tauri build --bundles nsis -- --locked
       - name: Command line tool
+        env:
+          MCPACK_CURSEFORGE_API_KEY: ${{ secrets.MCPACK_CURSEFORGE_API_KEY }}
         run: cargo build --release --locked -p mcpack-mcp
       - name: Collect
         run: |

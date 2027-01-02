@@ -234,6 +234,7 @@ fn relation(kind: &str) -> usize {
 }
 
 impl Builder {
+    #[allow(clippy::too_many_arguments)]
     fn link(&mut self, from: usize, to: usize, kind: &'static str, weight: u32, what: &str, text: impl Into<String>, file: &str) {
         if from == to {
             return;
@@ -453,13 +454,13 @@ pub fn build(src: &Source) -> crate::error::Result<Graph> {
                 size: if k == 0 { u.size } else { 0 },
                 parents: if top { vec![] } else { parent.clone().into_iter().collect() },
                 coremod: k == 0 && u.coremod,
-                aliases: m.provides.clone(),
+                aliases: if k == 0 { m.provides.iter().chain(&u.also).cloned().collect() } else { m.provides.clone() },
                 ..Default::default()
             };
-            b.nodes.push(node);
-            for a in std::iter::once(&m.id).chain(&m.provides) {
+            for a in std::iter::once(&node.id).chain(&node.aliases) {
                 b.ids.entry(a.to_ascii_lowercase()).or_insert(n);
             }
+            b.nodes.push(node);
             if k == 0 {
                 node_of[i] = Some(n);
                 let node = &mut b.nodes[n];
@@ -521,7 +522,7 @@ pub fn build(src: &Source) -> crate::error::Result<Graph> {
                     };
                     let shown = if versions.is_empty() || versions == "*" { String::new() } else { format!(" {versions}") };
                     let installed = b.nodes[to].version.clone();
-                    let fine = kind == "incompatible" && check::version_matches(&installed, range) == Some(false);
+                    let fine = kind == "incompatible" && check::version_matches(m.scheme(), &installed, range) == Some(false);
                     let note = if fine { format!(" (installed: {installed}, fine)") } else { String::new() };
                     b.link(from, to, kind, 1, "dependency", format!("{how} {dep}{shown}{note}"), &m.file);
                     if let Some(e) = b.edges.get_mut(&(from, to, relation(kind))) {

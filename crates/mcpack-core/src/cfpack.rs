@@ -1,16 +1,16 @@
 //! CurseForge modpack `.zip` (manifest.json) import / export, plus format detection.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, IoContext, Result};
+use crate::export::ExportReport;
+use crate::import::{self, Archive, Draft};
 use crate::meta::loader::LoaderKind;
-use crate::mrpack::{ExportReport, ImportReport};
-use crate::pack::schema::{LoaderSpec, ModSpec, PackFile, PackMeta, Source};
-use crate::pack::{Pack, PACK_FILE};
+use crate::pack::schema::{JvmSettings, LoaderSpec, ModSpec, PackFile, PackMeta, Source};
+use crate::source::curseforge::{self, CurseForge};
 use crate::util;
 use crate::Launcher;
 
@@ -22,14 +22,15 @@ struct CfManifest {
     manifest_type: String,
     #[serde(default = "one")]
     manifest_version: u32,
+    #[serde(default, deserialize_with = "util::null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "util::null_default")]
     version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "util::null_default")]
     author: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "util::null_default")]
     files: Vec<CfFileRef>,
-    #[serde(default = "overrides_dir")]
+    #[serde(default, deserialize_with = "util::null_default")]
     overrides: String,
 }
 
@@ -50,8 +51,11 @@ fn yes() -> bool {
 #[serde(rename_all = "camelCase")]
 struct CfMinecraft {
     version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "util::null_default")]
     mod_loaders: Vec<CfLoader>,
+    /// MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recommended_ram: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -87,223 +91,119 @@ impl PackFormat {
         }
     }
 
-    /// Detect by looking inside the archive.
-    pub fn detect(file: &Path) -> Result<Self> {
-        let f = std::fs::File::open(file).ctx(file)?;
-        let zip = zip::ZipArchive::new(f)?;
-        let names: Vec<&str> = zip.file_names().collect();
-        if names.contains(&"modrinth.index.json") {
-            Ok(Self::Mrpack)
-        } else if names.contains(&"manifest.json") {
-            Ok(Self::Curseforge)
+    pub(crate) fn of(a: &Archive) -> Option<Self> {
+        if a.has("modrinth.index.json") {
+            Some(Self::Mrpack)
+        } else if a.has("manifest.json") {
+            Some(Self::Curseforge)
         } else {
-            Err(Error::Invalid(format!(
-                "{} is neither a Modrinth .mrpack (modrinth.index.json) nor a CurseForge modpack zip (manifest.json)",
-                file.display()
-            )))
+            None
         }
+    }
+
+    pub(crate) fn unknown(file: &Path) -> Error {
+        Error::Invalid(format!(
+            "{} is neither a Modrinth .mrpack (modrinth.index.json) nor a CurseForge modpack zip (manifest.json)",
+            file.display()
+        ))
     }
 }
 
-impl Launcher {
-    /// Import a modpack archive (.mrpack or CurseForge .zip, auto-detected) into a new pack.
-    pub async fn import_pack(&self, file: &Path, dest: &Path, resolve: bool) -> Result<ImportReport> {
-        match PackFormat::detect(file)? {
-            PackFormat::Mrpack => self.import_mrpack(file, dest, resolve).await,
-            PackFormat::Curseforge => self.import_cfzip(file, dest, resolve).await,
-        }
+/// A CurseForge modpack: its files become exact CurseForge versions (fetching them needs an API key).
+pub(crate) fn read(archive: &mut Archive) -> Result<Draft> {
+    let m: CfManifest = archive.json("manifest.json")?;
+    let mut warnings = Vec::new();
+    let loaders = &m.minecraft.mod_loaders;
+    let id = loaders.iter().find(|l| l.primary).or(loaders.first()).map(|l| l.id.as_str()).unwrap_or_default();
+    let (kind, version) = parse_cf_loader(id, &m.minecraft.version)
+        .ok_or_else(|| Error::Invalid(format!("this pack needs the mod loader '{id}', which mcpack does not have (only Forge, NeoForge, Fabric and Quilt)")))?;
+    let (wanted, optional): (Vec<&CfFileRef>, Vec<&CfFileRef>) = m.files.iter().partition(|f| f.required);
+    if !optional.is_empty() {
+        let list = optional.iter().map(|f| format!("{} (file {})", f.project_id, f.file_id)).collect::<Vec<_>>().join(", ");
+        warnings.push(format!("{} optional files are left out. To add one: pack_add source=curseforge id=<project> version=<file>. Projects: {list}", optional.len()));
     }
-
-    /// Export a profile as `.mrpack` or a CurseForge modpack `.zip`.
-    pub async fn export_pack(&self, dir: &Path, profile: &str, format: PackFormat, out: Option<&Path>) -> Result<ExportReport> {
-        match format {
-            PackFormat::Mrpack => self.export_mrpack(dir, profile, out).await,
-            PackFormat::Curseforge => self.export_cfzip(dir, profile, out).await,
-        }
-    }
-
-    /// Import a CurseForge modpack zip. Files become pinned CurseForge specs
-    /// (resolving them needs a CurseForge API key).
-    pub async fn import_cfzip(&self, file: &Path, dest: &Path, resolve: bool) -> Result<ImportReport> {
-        let dest = std::path::absolute(dest).unwrap_or_else(|_| dest.to_path_buf());
-        if dest.join(PACK_FILE).exists() {
-            return Err(Error::Invalid(format!("{} already contains a pack", dest.display())));
-        }
-        let f = std::fs::File::open(file).ctx(file)?;
-        let mut zip = zip::ZipArchive::new(f)?;
-        let manifest: CfManifest = {
-            let mut e = zip.by_name("manifest.json")?;
-            let mut s = String::new();
-            e.read_to_string(&mut s).ctx(file)?;
-            serde_json::from_str(&s)?
-        };
-        let mut warnings = Vec::new();
-        let loader_id = manifest
-            .minecraft
-            .mod_loaders
-            .iter()
-            .find(|l| l.primary)
-            .or_else(|| manifest.minecraft.mod_loaders.first())
-            .map(|l| l.id.clone())
-            .unwrap_or_default();
-        let (loader, lv) = parse_cf_loader(&loader_id, &manifest.minecraft.version).unwrap_or_else(|| {
-            warnings.push(format!("unknown loader '{loader_id}', using fabric latest"));
-            (LoaderKind::Fabric, "latest".to_string())
-        });
-        let mut mods = Vec::new();
-        for f in &manifest.files {
-            if !f.required {
-                warnings.push(format!("optional CurseForge file {}/{} skipped", f.project_id, f.file_id));
-                continue;
-            }
-            mods.push(ModSpec {
-                source: Source::Curseforge,
-                id: Some(f.project_id.to_string()),
-                version: Some(f.file_id.to_string()),
-                deps: Some(false),
-                ..Default::default()
-            });
-        }
-        util::ensure_dir(&dest)?;
-        let prefix = format!("{}/", manifest.overrides.trim_end_matches('/'));
-        let mut overrides = 0;
-        for i in 0..zip.len() {
-            let mut e = zip.by_index(i)?;
-            let name = e.name().to_string();
-            let Some(rel) = name.strip_prefix(&prefix) else { continue };
-            if e.is_dir() || rel.is_empty() || rel.contains("..") {
-                continue;
-            }
-            let target = dest.join("overrides").join(rel);
-            util::ensure_parent(&target)?;
-            let mut buf = Vec::new();
-            e.read_to_end(&mut buf).ctx(&target)?;
-            std::fs::write(&target, buf).ctx(&target)?;
-            overrides += 1;
-        }
-        let pack_file = PackFile {
-            pack: PackMeta {
-                name: manifest.name.clone(),
-                version: Some(manifest.version.clone()).filter(|v| !v.is_empty()),
-                description: Some(format!("by {}", manifest.author)).filter(|_| !manifest.author.is_empty()),
-                minecraft: manifest.minecraft.version.clone(),
-                loader: LoaderSpec { kind: loader, version: lv },
-            },
-            mods,
+    let mods = wanted
+        .into_iter()
+        .map(|f| ModSpec {
+            source: Source::Curseforge,
+            id: Some(f.project_id.to_string()),
+            version: Some(f.file_id.to_string()),
+            deps: Some(false),
             ..Default::default()
-        };
-        let mut text = String::from("# Imported from a CurseForge modpack by mcpack.\n");
-        text.push_str(&toml::to_string_pretty(&pack_file)?);
-        std::fs::write(dest.join(PACK_FILE), text).ctx(&dest)?;
-        std::fs::write(dest.join(".gitignore"), "run/\n").ctx(&dest)?;
-        let n = pack_file.mods.len();
-        if resolve {
-            if let Err(e) = self.resolve(&dest, Default::default()).await {
-                warnings.push(format!("resolve failed: {e}"));
-            }
-        }
-        Ok(ImportReport {
-            pack_dir: dest.display().to_string(),
-            name: manifest.name,
-            minecraft: manifest.minecraft.version,
-            loader,
-            mods: n,
-            overrides,
-            warnings,
         })
-    }
+        .collect();
+    let pack = PackMeta {
+        name: import::pack_name(m.name),
+        version: Some(m.version).filter(|v| !v.is_empty()),
+        description: (!m.author.is_empty()).then(|| format!("by {}", m.author)),
+        minecraft: m.minecraft.version,
+        loader: LoaderSpec { kind, version },
+    };
+    // Given in MB by some packs.
+    let memory = m.minecraft.recommended_ram.filter(|mb| (512..=65_536).contains(mb)).map(|mb| format!("{mb}M"));
+    let file = PackFile { pack, mods, jvm: JvmSettings { memory, ..Default::default() }, ..Default::default() };
+    let folder = m.overrides.trim_matches('/');
+    let overrides = vec![if folder.is_empty() { overrides_dir() } else { folder.to_string() }];
+    Ok(Draft { file, origin: "Imported from a CurseForge modpack by mcpack.", overrides, warnings })
+}
 
-    /// Export a CurseForge modpack zip. CurseForge entries are listed in manifest.json; local
-    /// files are bundled in overrides; content from other sources is reported (CurseForge
-    /// manifests can only reference CurseForge files — use .mrpack for Modrinth content).
+impl Launcher {
+    /// Export a CurseForge modpack zip. Files from elsewhere cannot be listed in one, but most are on
+    /// CurseForge as well (looking them up needs an API key); the others are reported.
     pub async fn export_cfzip(&self, dir: &Path, profile: &str, out: Option<&Path>) -> Result<ExportReport> {
-        let dir = std::path::absolute(crate::pack::pack_dir(dir)).unwrap_or_else(|_| dir.to_path_buf());
-        let pack = Pack::load(&dir)?;
-        let (lock, _) = self.ensure_lock(&pack).await?;
-        let running = self.find_session(&dir, profile).is_some();
-        crate::instance::sync(&self.ctx, &pack, &lock, profile, Some(false), running).await?;
-        let eff = pack.effective(profile)?;
-        let inst = crate::paths::instance_dir(&dir, profile);
-        let mut warnings = Vec::new();
+        let mut b = self.bundle(dir, profile).await?;
         let mut files = Vec::new();
-        let mut overrides: BTreeMap<String, PathBuf> = BTreeMap::new();
-        for e in lock.closure(&eff.top_fingerprints()) {
-            match e.source {
-                Source::Curseforge => match (e.project_id.parse::<u64>(), e.version_id.parse::<u64>()) {
-                    (Ok(p), Ok(f)) => files.push(CfFileRef { project_id: p, file_id: f, required: true }),
-                    _ => warnings.push(format!("{}: bad CurseForge ids", e.name)),
+        // Fingerprint → entry.
+        let mut elsewhere = BTreeMap::new();
+        for (_, e) in b.downloads() {
+            match (e.source, e.project_id.parse(), e.version_id.parse()) {
+                (Source::Curseforge, Ok(project_id), Ok(file_id)) => files.push(CfFileRef { project_id, file_id, required: true }),
+                _ => match e.sha1.as_ref().and_then(|sha| self.ctx.paths.find_stored(sha, &e.filename)) {
+                    Some(p) => drop(elsewhere.insert(curseforge::fingerprint(&std::fs::read(&p).ctx(&p)?), e)),
+                    None => b.warnings.push(format!("{} ({}) is not included: the file is missing", e.name, e.filename)),
                 },
-                Source::File => {
-                    let p = util::resolve_rel(&dir, e.path.as_deref().unwrap_or(""));
-                    if p.exists() {
-                        overrides.insert(format!("{}/{}", e.kind.dir(), e.filename), p);
-                    }
+            }
+        }
+        if !elsewhere.is_empty() {
+            let prints: Vec<u32> = elsewhere.keys().copied().collect();
+            let found = match CurseForge::new(self.ctx.http.clone(), &self.ctx.cfg()) {
+                Ok(cf) => cf.files_by_fingerprint(&prints).await,
+                Err(e) => Err(e),
+            };
+            let found = found.unwrap_or_else(|e| {
+                b.warnings.push(format!("could not look up the other files on CurseForge: {e}"));
+                Default::default()
+            });
+            for (print, e) in elsewhere {
+                match found.get(&print).filter(|f| f.sha1() == e.sha1) {
+                    Some(f) => files.push(CfFileRef { project_id: f.mod_id, file_id: f.id, required: true }),
+                    None => b.warnings.push(format!("{} ({}) is not included: it is not on CurseForge, and a CurseForge pack can link to nothing else", e.name, e.filename)),
                 }
-                _ => warnings.push(format!(
-                    "{} ({}) not included: CurseForge manifests can only reference CurseForge files (export as mrpack for Modrinth content)",
-                    e.name,
-                    e.source.as_str()
-                )),
             }
         }
-        let mut roots = vec![dir.join("overrides")];
-        for n in pack.profile_chain_names(profile)? {
-            roots.push(dir.join("profiles").join(n).join("overrides"));
-        }
-        for r in roots {
-            for rel in util::walk_files(&r)? {
-                overrides.insert(rel.clone(), r.join(&rel));
-            }
-        }
-        for file in eff.config.keys() {
-            let p = inst.join(file);
-            if p.exists() {
-                overrides.insert(file.replace('\\', "/"), p);
-            }
-        }
-        if !eff.options.is_empty() && inst.join("options.txt").exists() {
-            overrides.insert("options.txt".into(), inst.join("options.txt"));
-        }
-        let loader_id = match lock.loader {
-            LoaderKind::Fabric => Some(format!("fabric-{}", lock.loader_version)),
-            LoaderKind::Quilt => Some(format!("quilt-{}", lock.loader_version)),
-            LoaderKind::Forge => Some(format!(
-                "forge-{}",
-                lock.loader_version.strip_suffix(&format!("-{}", eff.minecraft)).unwrap_or(&lock.loader_version)
-            )),
-            LoaderKind::NeoForge if eff.minecraft == "1.20.1" => Some(format!("neoforge-1.20.1-{}", lock.loader_version)),
-            LoaderKind::NeoForge => Some(format!("neoforge-{}", lock.loader_version)),
+        let version = b.loader_version();
+        let loader = match b.lock.loader {
             LoaderKind::Vanilla => None,
+            LoaderKind::NeoForge if b.eff.minecraft == "1.20.1" => Some(format!("neoforge-1.20.1-{version}")),
+            kind => Some(format!("{}-{version}", kind.as_str())),
         };
+        let meta = &b.pack.file.pack;
         let manifest = CfManifest {
             minecraft: CfMinecraft {
-                version: eff.minecraft.clone(),
-                mod_loaders: loader_id.into_iter().map(|id| CfLoader { id, primary: true }).collect(),
+                version: b.eff.minecraft.clone(),
+                mod_loaders: loader.into_iter().map(|id| CfLoader { id, primary: true }).collect(),
+                recommended_ram: b.eff.jvm.memory.as_deref().and_then(crate::launch::memory::parse_mb),
             },
             manifest_type: manifest_type(),
             manifest_version: 1,
-            name: pack.file.pack.name.clone(),
-            version: pack.file.pack.version.clone().unwrap_or_else(|| "1.0.0".into()),
+            name: meta.name.clone(),
+            version: meta.version.clone().unwrap_or_else(|| "1.0.0".into()),
             author: String::new(),
             files,
             overrides: overrides_dir(),
         };
-        let out = out
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| dir.join(format!("{}-{}-curseforge.zip", util::safe_component(&pack.file.pack.name), profile)));
-        util::ensure_parent(&out)?;
-        let f = std::fs::File::create(&out).ctx(&out)?;
-        let mut zip = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        zip.start_file("manifest.json", opts)?;
-        zip.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes()).ctx(&out)?;
-        for (rel, p) in &overrides {
-            zip.start_file(format!("overrides/{rel}"), opts)?;
-            let bytes = std::fs::read(p).ctx(p)?;
-            zip.write_all(&bytes).ctx(&out)?;
-        }
-        zip.finish()?;
-        Ok(ExportReport { path: out.display().to_string(), files: manifest.files.len(), overrides: overrides.len(), warnings })
+        let text = serde_json::to_string_pretty(&manifest)?;
+        b.write(out, "-curseforge.zip", ("manifest.json", text), manifest.files.len()).await
     }
 }
 

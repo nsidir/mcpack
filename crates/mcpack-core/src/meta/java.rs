@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::Platform;
-use crate::error::{Error, IoContext, Result};
+use crate::error::{Error, Result};
 use crate::http::{DownloadItem, Http};
-use crate::util;
+use crate::{process, util};
+
+/// In the folder of a runtime that is complete.
+pub(crate) const COMPLETE: &str = ".mcpack-complete";
 
 pub const JAVA_ALL_URL: &str =
     "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
@@ -68,25 +71,38 @@ pub fn java_exe(runtime_dir: &Path, p: &Platform) -> PathBuf {
 }
 
 /// Ensure Mojang runtime `component` (e.g. `java-runtime-delta`) is installed; returns java executable.
-pub async fn ensure_runtime(http: &Http, java_root: &Path, component: &str, p: &Platform) -> Result<PathBuf> {
-    let dir = java_root.join(component);
-    let marker = dir.join(".mcpack-complete");
-    let exe = java_exe(&dir, p);
-    if marker.exists() && exe.exists() {
+/// With `verify` the files of one that is there are read again, if Mojang's list can be had.
+pub async fn ensure_runtime(http: &Http, java_root: &Path, component: &str, p: &Platform, verify: bool) -> Result<PathBuf> {
+    let exe = java_exe(&java_root.join(component), p);
+    let there = java_root.join(component).join(COMPLETE).exists() && exe.exists();
+    if there && !verify {
         return Ok(exe);
     }
+    match download_runtime(http, java_root, component, p).await {
+        Err(e) if there => {
+            tracing::warn!("cannot check the Java runtime {component}: {e}");
+            Ok(exe)
+        }
+        done => done,
+    }
+}
+
+async fn download_runtime(http: &Http, java_root: &Path, component: &str, p: &Platform) -> Result<PathBuf> {
+    let dir = java_root.join(component);
+    let marker = dir.join(COMPLETE);
+    let exe = java_exe(&dir, p);
     let all: BTreeMap<String, BTreeMap<String, Vec<RuntimeEntry>>> = http.json(JAVA_ALL_URL).await?;
-    let key = p.java_runtime_key();
-    let entry = all
-        .get(key)
-        .and_then(|m| m.get(component))
-        .and_then(|v| v.first())
-        .ok_or_else(|| Error::NotFound(format!("Mojang java runtime {component} for {key}")))?;
+    let keys = p.java_runtime_keys();
+    let entry = keys
+        .iter()
+        .find_map(|k| all.get(*k)?.get(component)?.first())
+        .ok_or_else(|| Error::NotFound(format!("Mojang java runtime {component} for {} on {}", p.os, p.arch)))?;
     let manifest: RuntimeManifest = http.json(&entry.manifest.url).await?;
     let mut items = Vec::new();
     let mut executables = Vec::new();
     let mut links = Vec::new();
     for (path, f) in &manifest.files {
+        let Some(path) = util::archive_path(path) else { continue };
         let dest = dir.join(path);
         match f.kind.as_str() {
             "directory" => util::ensure_dir(&dest)?,
@@ -128,13 +144,56 @@ pub async fn ensure_runtime(http: &Http, java_root: &Path, component: &str, p: &
     {
         let _ = (&executables, &links);
     }
-    std::fs::write(&marker, &entry.version.name).ctx(&marker)?;
+    util::write_atomic(&marker, entry.version.name.as_bytes())?;
     Ok(exe)
+}
+
+/// Can a version that was made for Java `required` be given this one, when nobody asked for it in
+/// particular? Mods and loaders from before Java 16 rely on insides of Java that are closed since.
+pub fn fits(required: u32, major: u32) -> bool {
+    major == required || (required >= 16 && major > required)
+}
+
+/// The java program that a person means by a path: the program, or the folder of a Java.
+pub fn executable(text: &str) -> PathBuf {
+    let text = text.trim().trim_matches(['"', '\'']);
+    let path = match text.strip_prefix("~/").zip(dirs::home_dir()) {
+        Some((rest, home)) => home.join(rest),
+        None => PathBuf::from(text),
+    };
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+    if path.is_dir() {
+        let inside = [path.join("bin").join(exe), path.join(exe), path.join("Contents/Home/bin").join(exe)];
+        return inside.into_iter().find(|p| p.is_file()).unwrap_or(path);
+    }
+    // javaw.exe has no console to write its log to.
+    let windowless = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("javaw.exe") || n.eq_ignore_ascii_case("javaw"));
+    Some(path.with_file_name(exe)).filter(|p| windowless && p.is_file()).unwrap_or(path)
+}
+
+/// The Javas that are installed on this computer, in the order programs look for them.
+pub fn of_this_computer() -> Vec<PathBuf> {
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+    let home = std::env::var_os("JAVA_HOME").map(|h| PathBuf::from(h).join("bin"));
+    let on_path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+    let installed = ["/usr/lib/jvm", "/Library/Java/JavaVirtualMachines", r"C:\Program Files\Java", r"C:\Program Files\Eclipse Adoptium"];
+    let in_folders = installed.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten();
+    let in_folders = in_folders.flat_map(|e| [e.path().join("bin"), e.path().join("Contents/Home/bin")]);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in home.into_iter().chain(on_path).chain(in_folders).map(|d| d.join(exe)).filter(|p| p.is_file()) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// Best-effort detection of a Java executable's major version (`java -version`).
 pub async fn detect_major(java: &Path) -> Option<u32> {
-    let out = tokio::process::Command::new(java).arg("-version").output().await.ok()?;
+    let mut cmd = process::background(java);
+    cmd.arg("-version").stdin(std::process::Stdio::null()).kill_on_drop(true);
+    // Any other program could be behind the path, and wait for something.
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await.ok()?.ok()?;
     let text = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
     let re = regex::Regex::new(r#"version "(\d+)(?:\.(\d+))?"#).ok()?;
     let caps = re.captures(&text)?;

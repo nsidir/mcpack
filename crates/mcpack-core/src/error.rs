@@ -2,6 +2,8 @@ use std::path::Path;
 
 use thiserror::Error;
 
+use crate::resolve::ManualDownload;
+
 /// All errors produced by mcpack-core. Every variant has a stable machine-readable
 /// [`Error::code`] so automation (and AI agents) can branch on it.
 #[derive(Debug, Error)]
@@ -12,10 +14,12 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
-    #[error("http error: {0}")]
+    #[error("http error: {}", with_causes(.0))]
     Http(#[from] reqwest::Error),
     #[error("http {status} for {url}: {body}")]
     HttpStatus { status: u16, url: String, body: String },
+    #[error("{failed} of {total} downloads failed; the first one: {first}")]
+    Downloads { failed: usize, total: usize, first: Box<Error> },
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("toml parse error: {0}")]
@@ -40,6 +44,12 @@ pub enum Error {
     Agent(String),
     #[error("missing configuration: {0}")]
     Config(String),
+    /// Files whose authors only allow downloads from their web page, and which are not there yet.
+    #[error("{}", manual_message(.0))]
+    ManualDownload(Vec<ManualDownload>),
+    /// Somebody stopped it before it was done.
+    #[error("{0} was cancelled")]
+    Cancelled(&'static str),
     #[error("{0}")]
     Other(String),
 }
@@ -50,6 +60,7 @@ impl Error {
         match self {
             Error::Io { .. } => "io",
             Error::Http(_) | Error::HttpStatus { .. } => "http",
+            Error::Downloads { first, .. } => first.code(),
             Error::Json(_) => "json",
             Error::TomlDe(_) | Error::TomlEdit(_) | Error::TomlSer(_) => "toml",
             Error::Zip(_) => "zip",
@@ -60,13 +71,54 @@ impl Error {
             Error::Launch(_) => "launch",
             Error::Agent(_) => "agent",
             Error::Config(_) => "config",
+            Error::ManualDownload(_) => "manual_download",
+            Error::Cancelled(_) => "cancelled",
             Error::Other(_) => "other",
+        }
+    }
+
+    /// What the message says in words, for programs: the files of `manual_download`.
+    pub fn details(&self) -> Option<serde_json::Value> {
+        match self {
+            Error::ManualDownload(files) => Some(serde_json::json!({ "files": files })),
+            _ => None,
         }
     }
 
     pub fn io(path: impl AsRef<Path>, source: std::io::Error) -> Self {
         Error::Io { path: path.as_ref().display().to_string(), source }
     }
+}
+
+/// "error sending request for url (…)" alone does not say why; the causes do (no such host, timed out).
+fn with_causes(e: &reqwest::Error) -> String {
+    let mut s = e.to_string();
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        let c_text = c.to_string();
+        if !s.contains(&c_text) {
+            s.push_str(": ");
+            s.push_str(&c_text);
+        }
+        cause = c.source();
+    }
+    s
+}
+
+fn manual_message(files: &[ManualDownload]) -> String {
+    let list: Vec<String> = files
+        .iter()
+        .map(|m| match &m.page_url {
+            Some(u) => format!("{} ({u})", m.filename),
+            None => m.filename.clone(),
+        })
+        .collect();
+    format!(
+        "{} must be downloaded by hand, because the author only allows it from the web page: {}. Save {} to your Downloads folder or <pack>/manual and try again",
+        if files.len() == 1 { "1 file".to_string() } else { format!("{} files", files.len()) },
+        list.join(", "),
+        if files.len() == 1 { "it" } else { "them" },
+    )
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

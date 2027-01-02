@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use super::classfile;
+use super::classfile::{self, OldForge};
 use super::data::{self, DataScan};
 use super::source::Source;
 use crate::check::{self, ModMeta};
@@ -47,6 +47,8 @@ pub struct Unit {
     pub id_strings: BTreeMap<String, (u32, String, String)>,
     pub mixins: u32,
     pub coremod: bool,
+    /// Further ids old Forge knows it by.
+    pub also: Vec<String>,
     pub data: DataScan,
 }
 
@@ -82,8 +84,16 @@ pub fn extension(name: &str) -> String {
 
 /// Everything one jar says, its bundled jars included.
 pub fn scan_jar(bytes: &[u8], file: &str, loader: LoaderKind) -> JarResult {
-    let mut out = JarResult { meta: check::read_jar_bytes(bytes, file, 0, loader).ok().flatten(), ..Default::default() };
+    let mut out = JarResult { meta: check::read_jar_bytes(bytes, file, 0, loader), ..Default::default() };
     scan_unit(bytes, file, 0, None, loader, &mut out);
+    // Old Forge keeps most of it in the classes, which have been read by now.
+    if out.units.iter().flat_map(|u| &u.metas).all(|m| m.platform == "legacyforge") && out.units.iter().any(|u| !u.metas.is_empty() || !u.also.is_empty()) {
+        let platforms = out.meta.take().map(|m| m.platforms).unwrap_or_default();
+        let also: Vec<String> = out.units.iter().flat_map(|u| u.also.clone()).collect();
+        let mut metas = out.units.iter().flat_map(|u| u.metas.clone());
+        let first = metas.next().or_else(|| (!also.is_empty()).then(ModMeta::default));
+        out.meta = first.map(|m| ModMeta { file: file.to_string(), also, nested: metas.collect(), platforms, ..m });
+    }
     out
 }
 
@@ -99,7 +109,7 @@ fn scan_unit(bytes: &[u8], file: &str, depth: u32, parent: Option<usize>, loader
     };
     let mut u = Unit { file: file.to_string(), depth, size: bytes.len() as u64, parent, ..Default::default() };
     // Depth 3 keeps `read_jar_bytes` from descending: bundled jars are units of their own.
-    if let Ok(Some(mut m)) = check::read_jar_bytes(bytes, file, 3, loader) {
+    if let Some(mut m) = check::read_jar_bytes(bytes, file, 3, loader) {
         let more = std::mem::take(&mut m.nested);
         u.metas.push(m);
         u.metas.extend(more);
@@ -107,7 +117,7 @@ fn scan_unit(bytes: &[u8], file: &str, depth: u32, parent: Option<usize>, loader
     let me = out.units.len();
     out.units.push(Unit::default());
     let mut nested: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut forge_mods = Vec::new();
+    let mut forge = OldForge::default();
     let mut buf = Vec::new();
     for i in 0..zip.len() {
         let Ok(mut f) = zip.by_index(i) else { continue };
@@ -131,15 +141,15 @@ fn scan_unit(bytes: &[u8], file: &str, depth: u32, parent: Option<usize>, loader
                 continue;
             }
             if let Some(c) = classfile::parse(&buf) {
-                add_class(&mut u, c, &mut forge_mods);
+                add_class(&mut u, c, &mut forge);
             }
-        } else if name.ends_with(".jar") && (name.starts_with("META-INF/jars/") || name.starts_with("META-INF/jarjar/") || name.starts_with("META-INF/libraries/")) {
+        } else if check::is_bundled_jar(&name) {
             if depth < 3 && read(&mut f) {
                 nested.push((name, buf.clone()));
             }
         } else if name == "META-INF/MANIFEST.MF" {
             if read(&mut f) {
-                u.coremod = String::from_utf8_lossy(&buf).lines().any(|l| l.starts_with("FMLCorePlugin:"));
+                u.coremod = check::manifest_value(&String::from_utf8_lossy(&buf), "FMLCorePlugin").is_some();
             }
         } else if name.starts_with("data/") || name.starts_with("assets/") {
             u.data.note(&name);
@@ -148,14 +158,17 @@ fn scan_unit(bytes: &[u8], file: &str, depth: u32, parent: Option<usize>, loader
             }
         }
     }
-    legacy_metadata(&mut u, forge_mods, file);
+    if u.metas.iter().all(|m| m.platform == "legacyforge") {
+        check::add_forge_mods(&mut u.metas, forge.mods, file);
+        u.also = forge.provides;
+    }
     out.units[me] = u;
     for (name, b) in nested {
         scan_unit(&b, &format!("{file}!/{name}"), depth + 1, Some(me), loader, out);
     }
 }
 
-fn add_class(u: &mut Unit, c: classfile::ClassInfo, forge_mods: &mut Vec<classfile::ForgeMod>) {
+fn add_class(u: &mut Unit, c: classfile::ClassInfo, forge: &mut OldForge) {
     u.classes.push(class_key(&c.name));
     if let Some((p, _)) = c.name.rsplit_once('/') {
         if !u.packages.contains(p) {
@@ -176,55 +189,15 @@ fn add_class(u: &mut Unit, c: classfile::ClassInfo, forge_mods: &mut Vec<classfi
             u.asks_for.entry(s.to_ascii_lowercase()).or_insert_with(|| c.name.clone());
         }
     }
-    forge_mods.extend(c.forge_mod);
-}
-
-/// Old Forge keeps the real dependencies (and, without mcmod.info, everything) in `@Mod`.
-fn legacy_metadata(u: &mut Unit, found: Vec<classfile::ForgeMod>, file: &str) {
-    let legacy = u.metas.iter().all(|m| m.platform == "legacyforge");
-    if !legacy {
-        return;
-    }
-    for f in found {
-        // `@Mod("id")` without anything else is the modern form, described by mods.toml.
-        if f.name.is_none() && f.version.is_none() && f.dependencies.is_none() && !u.metas.iter().any(|m| m.id == f.id) {
-            continue;
-        }
-        let i = match u.metas.iter().position(|m| m.id.eq_ignore_ascii_case(&f.id)) {
-            Some(i) => i,
-            None => {
-                u.metas.push(ModMeta { id: f.id.clone(), file: file.to_string(), platform: "legacyforge".into(), ..Default::default() });
-                u.metas.len() - 1
-            }
-        };
-        let m = &mut u.metas[i];
-        if m.version.is_empty() || m.version.contains("${") {
-            m.version = f.version.unwrap_or_default();
-        }
-        m.name = m.name.take().or(f.name);
-        for (id, range, required) in classfile::forge_dependencies(f.dependencies.as_deref().unwrap_or("")) {
-            let range = check::maven_range(&range);
-            if required {
-                m.optional.remove(&id);
-                m.depends.insert(id, range);
-            } else if !m.depends.contains_key(&id) {
-                m.optional.insert(id, range);
-            }
-        }
-    }
-}
-
-/// Workers to use: leave a core for the rest of the computer.
-pub fn workers(jobs: usize) -> usize {
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    cores.saturating_sub(1).clamp(1, 12).min(jobs.max(1))
+    forge.mods.extend(c.forge.mods);
+    forge.provides.extend(c.forge.provides);
 }
 
 /// Scan all mod jars, largest first so the workers finish together.
 pub fn scan_mods(src: &Source, loader: LoaderKind) -> (Vec<(String, JarResult)>, Vec<JarTiming>, usize) {
     let mut jobs = src.mod_jars();
     jobs.sort_by_key(|f| std::cmp::Reverse(f.size));
-    let n = workers(jobs.len());
+    let n = crate::util::workers(jobs.len());
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<(String, JarResult, JarTiming)>> = Mutex::new(Vec::new());
     let started = Instant::now();

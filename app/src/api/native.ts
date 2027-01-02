@@ -1,7 +1,7 @@
 // Native transport: forwards to mcpack-core through the Tauri shell (app/src-tauri/src/main.rs).
 //
-//   invoke("mcpack_call", { tool, args })  -> result JSON, or rejects with { code, message }
-//   event  "mcpack://event"                -> BackendEvent payloads (logs, session state, activity)
+//   invoke("mcpack_call", { tool, args })  -> result JSON, or rejects with { code, message, details }
+//   event  "mcpack://event"                -> BackendEvents (logs, game state, activity), from bridge.rs
 //
 // `tool` uses the same names as `mcpack call <tool>` / MCP tools, so the UI, the CLI and
 // AI agents all drive one surface. This file only adapts result shapes to ./types.ts.
@@ -11,12 +11,18 @@ import {
   type ActivityEvent,
   type Backend,
   type BackendEvent,
-  type ContentEntry,
+  type CheckReport,
+  type DoctorReport,
   type ExportReport,
   type GlobalConfig,
   type InstanceState,
+  type LogPart,
+  type ManualFile,
   type Pack,
+  type PackDetails,
+  type RepairReport,
   type SearchHit,
+  type Update,
   type VersionSummary,
   BackendError,
   PACK_FORMATS,
@@ -35,14 +41,26 @@ interface TauriGlobal {
 }
 const tauri = () => (window as unknown as { __TAURI__: TauriGlobal }).__TAURI__;
 
-async function call<T>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
+/** A command of the shell (app/src-tauri/src/main.rs). */
+async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   try {
-    return await tauri().core.invoke<T>("mcpack_call", { tool, args });
+    return await tauri().core.invoke<T>(command, args);
   } catch (err) {
-    const e = err as { code?: string; message?: string };
-    throw new BackendError(e?.code ?? "other", e?.message ?? String(err));
+    const e = err as { code?: string; message?: string; details?: { files?: ManualFile[] } };
+    throw new BackendError(e?.code ?? "other", e?.message ?? String(err), e?.details?.files);
   }
 }
+
+const call = <T>(tool: string, args: Record<string, unknown> = {}) => invoke<T>("mcpack_call", { tool, args });
+
+/** Do two paths mean the same folder? Windows writes them in more than one way. */
+const samePath = (a: string, b: string) => {
+  const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
+  return norm(a) === norm(b);
+};
+
+/** What `launch` and `restart` have to say besides that it worked. */
+const notes = (r: { sync?: { warnings?: string[] } }) => r.sync?.warnings ?? [];
 
 /** Raw activity journal entry (core `ActivityEntry`). */
 interface RawActivity {
@@ -64,6 +82,7 @@ function summarize(a: RawActivity): string {
   if (a.error) return a.error.slice(0, 160);
   const arg = (k: string) => (typeof a.args?.[k] === "string" ? (a.args[k] as string) : "");
   const packName = a.pack ? a.pack.split(/[\\/]/).pop() : undefined;
+  const result = (a.result ?? {}) as { passed?: boolean; outcome?: string; actions?: unknown[]; name?: string };
   let s: string;
   switch (a.tool) {
     case "pack_add":
@@ -75,8 +94,20 @@ function summarize(a: RawActivity): string {
     case "pack_set":
       s = `Set ${arg("path")} = ${JSON.stringify(a.args?.value)}`;
       break;
+    case "pack_init":
+      s = `Create ${arg("name")}`;
+      break;
+    case "import_pack":
+      s = `Import ${result.name ?? arg("file").split(/[\\/]/).pop()}`;
+      break;
     case "launch":
       s = `Launch profile ${arg("profile") || "default"}`;
+      break;
+    case "smoke_test":
+      s = result.passed == null ? "Smoke test" : result.passed ? "Smoke test passed" : `Smoke test failed: ${result.outcome}`;
+      break;
+    case "doctor":
+      s = result.actions ? `Doctor: ${result.actions.length} ${result.actions.length === 1 ? "fix" : "fixes"}` : "Doctor";
       break;
     case "game_command":
       s = `/${arg("command").replace(/^\//, "")}`;
@@ -102,9 +133,19 @@ function toActivity(a: RawActivity): ActivityEvent {
     status: a.status,
     durationMs: a.duration_ms,
     errorCode: a.error_code,
+    error: a.error,
     params: a.args,
     result: a.result,
   };
+}
+
+/** Event payloads as the shell sends them: two of them carry the core's own structures. */
+type RawEvent = Exclude<BackendEvent, { type: "activity" | "content" }> | { type: "activity"; event: RawActivity } | { type: "content"; packId: string; info: PackDetails };
+
+function toEvent(e: RawEvent): BackendEvent {
+  if (e.type === "activity") return { type: "activity", event: toActivity(e.event) };
+  if (e.type === "content") return { type: "content", packId: e.packId, details: e.info };
+  return e;
 }
 
 export const nativeBackend: Backend = {
@@ -114,15 +155,12 @@ export const nativeBackend: Backend = {
   async createPack(input) {
     const info = await call<{ dir: string }>("pack_init", { ...input });
     const packs = await call<Pack[]>("pack_list");
-    const pack = packs.find((p) => p.id === info.dir);
+    const pack = packs.find((p) => samePath(p.id, info.dir));
     if (!pack) throw new BackendError("not_found", `created ${info.dir} but it is not in the pack list`);
     return pack;
   },
-  async content(pack) {
-    const info = await call<{ content: ContentEntry[] }>("pack_show", { pack });
-    return info.content ?? [];
-  },
-  search: (pack, query, kind) => call<SearchHit[]>("search_mods", { pack, query, kind, limit: 20 }),
+  details: (pack) => call<PackDetails>("pack_show", { pack }),
+  search: (pack, query, kind, source) => call<SearchHit[]>("search_mods", { pack, query, kind, source, limit: 20 }),
   async addContent(pack, item, version) {
     await call("pack_add", {
       pack,
@@ -151,6 +189,7 @@ export const nativeBackend: Backend = {
   async openFolder(pack, profile, what) {
     await call("open_folder", { pack, profile, what });
   },
+  openHome: () => invoke<void>("mcpack_open_home"),
   async openUrl(url) {
     // The opener capability (src-tauri/capabilities/default.json) only allows https pages.
     if (!/^https:\/\//i.test(url)) throw new BackendError("invalid", `only https pages can be opened: ${url}`);
@@ -164,28 +203,33 @@ export const nativeBackend: Backend = {
   async removeContent(pack, slug) {
     await call("pack_remove", { pack, id: slug });
   },
-  async updateContent(pack, slug) {
-    await call("update", { pack, ids: [slug] });
+  checkUpdates: (pack) => call<Update[]>("check_updates", { pack }),
+  async updateContent(pack, ids) {
+    await call("update", { pack, ids });
   },
   async resolve(pack) {
     await call("resolve", { pack });
   },
+  async setMemory(pack, mb) {
+    if (mb == null) await call("pack_unset", { pack, path: "jvm.memory" });
+    else await call("pack_set", { pack, path: "jvm.memory", value: mb % 1024 ? `${mb}M` : `${mb / 1024}G` });
+  },
+  check: (pack, profile) => call<CheckReport>("check", { pack, profile }),
+  doctor: (pack, profile) => call<DoctorReport>("doctor", { pack, profile }),
+  repair: (pack, profile) => call<RepairReport>("repair", { pack, profile }),
   async setWatch(pack, on, profile) {
     if (on) {
       await call("watch_start", { pack, profile });
       return;
     }
     // Stop every watch on this pack, whichever profile it was started for.
-    const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
     const watches = await call<{ id: string; pack_dir: string }[]>("watches");
-    for (const w of watches.filter((x) => norm(x.pack_dir) === norm(pack))) await call("watch_stop", { watch: w.id });
+    for (const w of watches.filter((x) => samePath(x.pack_dir, pack))) await call("watch_stop", { watch: w.id });
   },
   async setDev(pack, { key, value }) {
     await call("pack_set", { pack, path: `dev.${key}`, value });
   },
-  async restart(pack, profile) {
-    await call("restart", { pack, profile });
-  },
+  restart: async (pack, profile) => notes(await call("restart", { pack, profile })),
   async pickImportFile() {
     const r = await tauri().dialog.open({
       title: "Import modpack",
@@ -196,24 +240,27 @@ export const nativeBackend: Backend = {
     return typeof r === "string" ? r : null;
   },
   async importPack(file) {
-    const r = await call<{ pack_dir: string; warnings?: string[] }>("import_pack", { file });
+    const r = await call<{ pack_dir: string; mods: number; ready: boolean; todo?: string[]; manual_downloads?: ManualFile[]; warnings?: string[] }>("import_pack", { file });
     const packs = await call<Pack[]>("pack_list");
-    const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
-    const pack = packs.find((p) => norm(p.id) === norm(r.pack_dir));
+    const pack = packs.find((p) => samePath(p.id, r.pack_dir));
     if (!pack) throw new BackendError("not_found", `imported into ${r.pack_dir} but it is not in the pack list`);
-    return { pack, warnings: r.warnings ?? [] };
+    return { pack, mods: r.mods, ready: r.ready, todo: r.todo ?? [], manual: r.manual_downloads ?? [], warnings: r.warnings ?? [] };
   },
   async pickExportPath(defaultName, format) {
     const f = PACK_FORMATS.find((x) => x.value === format)!;
     return tauri().dialog.save({ title: "Export modpack", defaultPath: `${defaultName}.${f.ext}`, filters: [{ name: f.label, extensions: [f.ext] }] });
   },
   exportPack: (pack, profile, format, out) => call<ExportReport>("export_pack", { pack, profile, format, out }),
-  instances: () => tauri().core.invoke<Record<string, InstanceState>>("mcpack_instances"),
-  async launch(pack, profile) {
-    await call("launch", { pack, profile });
+  instances: () => invoke<Record<string, InstanceState>>("mcpack_instances"),
+  launch: async (pack, profile, allow_missing = false) => notes(await call("launch", { pack, profile, allow_missing })),
+  async stop(pack, now) {
+    await call("stop", { pack, grace_secs: now ? 0 : undefined });
   },
-  async stop(pack) {
-    await call("stop", { pack });
+  lastLog: (pack) => invoke<LogPart | null>("mcpack_log", { pack }),
+  async screenshot(pack) {
+    const { path } = await call<{ path: string }>("screenshot", { pack });
+    // Without the preview there is still the file.
+    return { path, image: await invoke<string>("mcpack_image", { path }).catch(() => undefined) };
   },
   agent: (pack, method, params = {}) => call("agent_call", { pack, method, params }),
   graph: (source, refresh) => call<ModGraph>("mod_graph", { ...source, refresh: !!refresh, evidence: 3 }),
@@ -244,18 +291,10 @@ export const nativeBackend: Backend = {
     return raw.map(toActivity);
   },
   getConfig: () => call<GlobalConfig>("config_get"),
-  async saveConfig(config) {
-    await call("config_set", { config });
+  async saveConfig(patch) {
+    await call("config_set", { config: patch });
   },
-  subscribe(fn) {
-    let off: (() => void) | undefined;
-    let cancelled = false;
-    void tauri()
-      .event.listen<BackendEvent>("mcpack://event", (e) => fn(e.payload))
-      .then((un) => (cancelled ? un() : (off = un)));
-    return () => {
-      cancelled = true;
-      off?.();
-    };
+  async subscribe(fn) {
+    await tauri().event.listen<RawEvent>("mcpack://event", (e) => fn(toEvent(e.payload)));
   },
 };

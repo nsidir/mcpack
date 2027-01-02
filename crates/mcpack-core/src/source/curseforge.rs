@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use futures::stream::StreamExt;
 use serde::Deserialize;
 
 use super::{DepRef, ResolvedVersion, SearchFilters, SearchHit, VersionSummary};
+use crate::config::GlobalConfig;
 use crate::error::{Error, Result};
 use crate::http::Http;
 use crate::meta::loader::LoaderKind;
-use crate::pack::schema::{Channel, ModKind, Source};
+use crate::pack::schema::{Channel, ModKind, ModSpec, Source};
 
 pub const API: &str = "https://api.curseforge.com/v1";
 const MINECRAFT_GAME_ID: u32 = 432;
@@ -69,6 +71,14 @@ pub struct CfFile {
     pub dependencies: Vec<CfDep>,
     #[serde(default)]
     pub game_versions: Vec<String>,
+    #[serde(default)]
+    pub file_fingerprint: Option<u64>,
+}
+
+impl CfFile {
+    pub fn sha1(&self) -> Option<String> {
+        self.hashes.iter().find(|h| h.algo == 1).map(|h| h.value.to_ascii_lowercase()).filter(|h| h.len() == 40)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -121,6 +131,28 @@ pub fn effective_key(user: Option<String>) -> Option<String> {
         .or_else(|| BUILTIN_KEY.map(str::to_string).filter(|k| !k.trim().is_empty()))
 }
 
+/// How CurseForge recognizes a file: MurmurHash2 (seed 1) over everything that is no white space.
+pub fn fingerprint(data: &[u8]) -> u32 {
+    const M: u32 = 0x5bd1_e995;
+    let bytes: Vec<u8> = data.iter().copied().filter(|b| !matches!(b, 9 | 10 | 13 | 32)).collect();
+    let mut h = 1 ^ bytes.len() as u32;
+    let mut chunks = bytes.chunks_exact(4);
+    for c in &mut chunks {
+        let mut k = u32::from_le_bytes([c[0], c[1], c[2], c[3]]).wrapping_mul(M);
+        k ^= k >> 24;
+        h = h.wrapping_mul(M) ^ k.wrapping_mul(M);
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() {
+        for (i, b) in rest.iter().enumerate() {
+            h ^= (*b as u32) << (8 * i);
+        }
+        h = h.wrapping_mul(M);
+    }
+    h = (h ^ (h >> 13)).wrapping_mul(M);
+    h ^ (h >> 15)
+}
+
 /// Batch endpoints accept many ids per request; keep requests reasonably small.
 const BATCH: usize = 200;
 
@@ -128,31 +160,47 @@ const BATCH: usize = 200;
 struct Cache {
     mods: HashMap<u64, CfMod>,
     files: HashMap<u64, CfFile>,
+    /// Ids by slug, and file lists by what was asked.
+    slugs: HashMap<String, u64>,
+    lists: HashMap<String, Vec<CfFile>>,
 }
 
 #[derive(Clone)]
 pub struct CurseForge {
     http: Http,
+    api: String,
     key: String,
     cache: Arc<Mutex<Cache>>,
 }
 
 impl CurseForge {
-    pub fn new(http: Http, key: Option<String>) -> Result<Self> {
-        let key = effective_key(key).ok_or_else(|| {
+    pub fn new(http: Http, cfg: &GlobalConfig) -> Result<Self> {
+        let key = effective_key(cfg.curseforge_api_key.clone()).ok_or_else(|| {
             Error::Config(
-                "CurseForge requires an API key: set CURSEFORGE_API_KEY or `curseforge_api_key` in the mcpack config.toml (get one at https://console.curseforge.com)".into(),
+                "CurseForge only answers launchers with an API key. Get a free one at https://console.curseforge.com and enter it in Settings (or: config_set key=curseforge_api_key value=<key>)".into(),
             )
         })?;
-        Ok(Self { http, key, cache: Default::default() })
+        let api = cfg.curseforge_api.as_deref().unwrap_or(API).trim_end_matches('/').to_string();
+        Ok(Self { http, api, key, cache: Default::default() })
+    }
+
+    /// "HTTP 403" means that the key is wrong, and nothing else would tell the player so.
+    fn explain(e: Error) -> Error {
+        match e {
+            Error::HttpStatus { status: 401 | 403, .. } => Error::Config(
+                "CurseForge refused the API key. Check it in Settings against the one shown at https://console.curseforge.com (it starts with $2a$10$; in a terminal put it in single quotes)".into(),
+            ),
+            e => e,
+        }
     }
 
     async fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: &serde_json::Value) -> Result<T> {
         let key = self.key.clone();
         let d: Data<T> = self
             .http
-            .post_json_with(&format!("{API}{path}"), body, |r| r.header("x-api-key", &key).header("Accept", "application/json"))
-            .await?;
+            .post_json_with(&format!("{}{path}", self.api), body, |r| r.header("x-api-key", &key).header("Accept", "application/json"))
+            .await
+            .map_err(Self::explain)?;
         Ok(d.data)
     }
 
@@ -187,6 +235,46 @@ impl CurseForge {
         Ok(())
     }
 
+    /// Find files by their [`fingerprint`]; those CurseForge does not have are absent.
+    pub async fn files_by_fingerprint(&self, prints: &[u32]) -> Result<HashMap<u32, CfFile>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Matches {
+            #[serde(default)]
+            exact_matches: Vec<Match>,
+        }
+        #[derive(Deserialize)]
+        struct Match {
+            file: CfFile,
+        }
+        let mut out = HashMap::new();
+        for chunk in prints.chunks(BATCH) {
+            let m: Matches = self.post(&format!("/fingerprints/{MINECRAFT_GAME_ID}"), &serde_json::json!({ "fingerprints": chunk })).await?;
+            out.extend(m.exact_matches.into_iter().filter_map(|m| Some((m.file.file_fingerprint? as u32, m.file))));
+        }
+        Ok(out)
+    }
+
+    /// Ask for the file lists of many projects at the same time, for [`resolve`](Self::resolve) to
+    /// find. What fails here is asked for again there, and reported then.
+    pub async fn prefetch_latest(&self, specs: impl Iterator<Item = &ModSpec>, mc: &str, loader: LoaderKind) {
+        let specs: Vec<(String, Option<ModKind>)> = specs.filter_map(|s| Some((s.id.clone()?, s.kind))).collect();
+        if specs.len() < 2 {
+            return;
+        }
+        let ids: Vec<u64> = specs.iter().filter_map(|(id, _)| id.parse().ok()).collect();
+        for chunk in ids.chunks(BATCH) {
+            let found: Result<Vec<CfMod>> = self.post("/mods", &serde_json::json!({ "modIds": chunk })).await;
+            let mut c = self.cache.lock().unwrap();
+            c.mods.extend(found.into_iter().flatten().map(|m| (m.id, m)));
+        }
+        let lists = specs.iter().map(|(id, kind)| async move {
+            let m = self.get_mod(id).await?;
+            self.candidate_files(&m, kind.unwrap_or_else(|| kind_from_class(m.class_id)), mc, loader).await
+        });
+        futures::stream::iter(lists.collect::<Vec<_>>()).buffer_unordered(8).collect::<Vec<_>>().await;
+    }
+
     /// `GET /mods/{mod}/files/{file}/download-url`: sometimes yields a URL when the file
     /// metadata has none. `None` when CurseForge still refuses (author opted out).
     async fn download_url(&self, mod_id: u64, file_id: u64) -> Option<String> {
@@ -201,8 +289,9 @@ impl CurseForge {
         let key = self.key.clone();
         let d: Data<T> = self
             .http
-            .json_with(&format!("{API}{path}"), |r| r.header("x-api-key", &key).header("Accept", "application/json").query(q))
-            .await?;
+            .json_with(&format!("{}{path}", self.api), |r| r.header("x-api-key", &key).header("Accept", "application/json").query(q))
+            .await
+            .map_err(Self::explain)?;
         Ok(d.data)
     }
 
@@ -211,10 +300,18 @@ impl CurseForge {
             if let Some(m) = self.cache.lock().unwrap().mods.get(&id) {
                 return Ok(m.clone());
             }
-            return self.get(&format!("/mods/{id}"), &[]).await.map_err(|e| match e {
+            let m: CfMod = self.get(&format!("/mods/{id}"), &[]).await.map_err(|e| match e {
                 Error::HttpStatus { status: 404, .. } => Error::NotFound(format!("CurseForge mod {id}")),
                 other => other,
-            });
+            })?;
+            self.cache.lock().unwrap().mods.insert(m.id, m.clone());
+            return Ok(m);
+        }
+        {
+            let c = self.cache.lock().unwrap();
+            if let Some(m) = c.slugs.get(id_or_slug).and_then(|id| c.mods.get(id)) {
+                return Ok(m.clone());
+            }
         }
         let hits: Vec<CfMod> = self
             .get(
@@ -225,9 +322,11 @@ impl CurseForge {
         // Prefer the mods class when a slug is shared across classes.
         let mut hits = hits;
         hits.sort_by_key(|m| if m.class_id == Some(6) { 0 } else { 1 });
-        hits.into_iter()
-            .next()
-            .ok_or_else(|| Error::NotFound(format!("CurseForge project with slug '{id_or_slug}'")))
+        let m = hits.into_iter().next().ok_or_else(|| Error::NotFound(format!("CurseForge project with slug '{id_or_slug}'")))?;
+        let mut c = self.cache.lock().unwrap();
+        c.slugs.insert(id_or_slug.to_string(), m.id);
+        c.mods.insert(m.id, m.clone());
+        Ok(m)
     }
 
     async fn files(&self, mod_id: u64, mc: Option<&str>, loader_type: Option<u32>) -> Result<Vec<CfFile>> {
@@ -238,8 +337,13 @@ impl CurseForge {
         if let Some(t) = loader_type {
             q.push(("modLoaderType", t.to_string()));
         }
+        let key = format!("{mod_id} {q:?}");
+        if let Some(f) = self.cache.lock().unwrap().lists.get(&key) {
+            return Ok(f.clone());
+        }
         let mut files: Vec<CfFile> = self.get(&format!("/mods/{mod_id}/files"), &q).await?;
         files.sort_by(|a, b| b.file_date.cmp(&a.file_date));
+        self.cache.lock().unwrap().lists.insert(key, files.clone());
         Ok(files)
     }
 
@@ -247,7 +351,10 @@ impl CurseForge {
         if let Some(f) = self.cache.lock().unwrap().files.get(&file_id).filter(|f| f.mod_id == mod_id) {
             return Ok(f.clone());
         }
-        self.get(&format!("/mods/{mod_id}/files/{file_id}"), &[]).await
+        self.get(&format!("/mods/{mod_id}/files/{file_id}"), &[]).await.map_err(|e| match e {
+            Error::HttpStatus { status: 404, .. } => Error::NotFound(format!("CurseForge file {file_id} of project {mod_id}")),
+            other => other,
+        })
     }
 
     async fn candidate_files(&self, m: &CfMod, kind: ModKind, mc: &str, loader: LoaderKind) -> Result<Vec<CfFile>> {
@@ -409,7 +516,8 @@ impl CurseForge {
             .links
             .as_ref()
             .and_then(|l| l.website_url.clone())
-            .map(|u| format!("{}/files/{}", u.trim_end_matches('/'), f.id));
+            // The page that starts the download of this file.
+            .map(|u| format!("{}/download/{}", u.trim_end_matches('/'), f.id));
         ResolvedVersion {
             source: Source::Curseforge,
             project_id: m.id.to_string(),
@@ -422,7 +530,7 @@ impl CurseForge {
             filename: f.file_name.clone(),
             url: f.download_url.clone(),
             page_url: page,
-            sha1: f.hashes.iter().find(|h| h.algo == 1).map(|h| h.value.clone()),
+            sha1: f.sha1(),
             sha512: None,
             size: f.file_length,
             required,

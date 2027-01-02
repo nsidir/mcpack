@@ -500,7 +500,7 @@ fn memory(r: &Recording) -> MemoryReport {
     }
     let pts: Vec<(f64, f64)> = low.into_iter().map(|(k, v)| (k as f64 / 2.0, v)).collect();
     let minutes = pts.last().map_or(0.0, |l| l.0 - pts[0].0);
-    if minutes < TREND_MINUTES {
+    if minutes < TREND_MINUTES || pts.len() < 6 {
         out.detail = format!("not enough time in one world to judge memory growth ({:.0} of {TREND_MINUTES:.0} minutes)", minutes.max(0.0));
         return out;
     }

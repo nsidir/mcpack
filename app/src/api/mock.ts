@@ -1,6 +1,10 @@
-// Simulated backend. Lets the whole UI run (and be designed) before mcpack-core's tool
-// surface is stable. It behaves like the real thing: async calls, pushed events, stable
-// error codes, and an activity record for every action.
+// Simulated backend: the whole UI runs in a plain browser tab. It behaves like the real thing: async
+// calls, pushed events, stable error codes, and an activity record for every action. To see what
+// goes wrong with real packs as well:
+// - importing a pack gives one with a file to download by hand, which the launch then asks for
+// - "Vanilla Plus" crashes until "Find and fix" has been used on it
+// - "Shader Lab" takes a while to save and close
+// - "Old Server Pack" cannot be read; with #fail in the address the launcher does not start at first
 
 import {
   type ActivityEvent,
@@ -12,11 +16,14 @@ import {
   type ContentKind,
   type GlobalConfig,
   type InstanceState,
-  type LogLevel,
+  type ManualFile,
   type Pack,
+  type PackDetails,
   type SearchHit,
   type WatchEvent,
 } from "./types";
+import type { Problem } from "./insight";
+import type { LogLevel, RawLine } from "./log";
 import { mockFind, mockGraph, mockLeak, mockRuntime, mockUsage, mockUsages } from "./mockInsight";
 
 const listeners = new Set<(e: BackendEvent) => void>();
@@ -39,7 +46,6 @@ const packs: Pack[] = [
     loaderVersion: "0.16.9",
     profiles: ["client", "test"],
     lock: "synced",
-    pendingChanges: 0,
     watch: true,
   },
   {
@@ -51,7 +57,6 @@ const packs: Pack[] = [
     loaderVersion: "0.16.9",
     profiles: ["client"],
     lock: "stale",
-    pendingChanges: 2,
     watch: false,
   },
   {
@@ -63,10 +68,34 @@ const packs: Pack[] = [
     loaderVersion: "0.16.9",
     profiles: ["client", "bench"],
     lock: "synced",
-    pendingChanges: 0,
     watch: false,
   },
+  {
+    id: "old-server",
+    name: "old-server-pack",
+    path: "C:\\packs\\old-server-pack",
+    minecraft: "",
+    loader: "vanilla",
+    loaderVersion: "",
+    profiles: [],
+    lock: "stale",
+    watch: false,
+    error: "toml parse error: TOML parse error at line 3, column 13\n  |\n3 | minecraft = 1.20.1\n  |             ^^^^^^\ninvalid float",
+  },
 ];
+
+/** Entries with a newer version. */
+const newer: Record<string, string> = { sodium: "0.6.6", "xaeros-minimap": "24.7.0" };
+const memory: Record<string, number | undefined> = {};
+/** Packs that miss a file which only a person can download. */
+const missing = new Map<string, ManualFile[]>();
+/** Packs that do not start as they are. */
+const broken = new Set(["vanilla-plus"]);
+
+const details = (packId: string): PackDetails => ({
+  content: [...(content[packId] ?? [])],
+  memory: { set: memory[packId], automatic: (content[packId]?.length ?? 0) > 40 ? 6144 : 4096, computer: 16_310 },
+});
 
 const e = (
   slug: string,
@@ -75,41 +104,41 @@ const e = (
   size: number,
   o: Partial<ContentEntry> = {},
 ): ContentEntry => ({
+  key: slug,
   slug,
   name,
   version,
   size,
   kind: "mod",
   source: "modrinth",
-  side: "client",
   dependency: false,
   ...o,
 });
 
 const content: Record<string, ContentEntry[]> = {
   "create-lite": [
-    e("fabric-api", "Fabric API", "0.115.0+1.21.1", 2_310_000, { side: "both", dependency: true }),
-    e("sodium", "Sodium", "0.6.5", 1_240_000, { update: "0.6.6" }),
-    e("lithium", "Lithium", "0.14.3", 720_000, { side: "both" }),
+    e("fabric-api", "Fabric API", "0.115.0+1.21.1", 2_310_000, { dependency: true }),
+    e("sodium", "Sodium", "0.6.5", 1_240_000, { deps: ["fabric-api"] }),
+    e("lithium", "Lithium", "0.14.3", 720_000),
     e("iris", "Iris Shaders", "1.8.1", 2_870_000),
     e("modmenu", "Mod Menu", "11.0.3", 790_000),
-    e("ferrite-core", "FerriteCore", "7.0.2", 130_000, { side: "both" }),
+    e("ferrite-core", "FerriteCore", "7.0.2", 130_000),
     e("immediatelyfast", "ImmediatelyFast", "1.3.3", 610_000),
     e("entityculling", "Entity Culling", "1.7.2", 240_000),
-    e("jei", "Just Enough Items", "19.21.0.247", 1_120_000, { source: "curseforge", side: "both" }),
-    e("xaeros-minimap", "Xaero's Minimap", "24.6.1", 980_000, { source: "curseforge", update: "24.7.0" }),
+    e("jei", "Just Enough Items", "19.21.0.247", 1_120_000, { source: "curseforge" }),
+    e("xaeros-minimap", "Xaero's Minimap", "24.6.1", 980_000, { source: "curseforge" }),
     e("faithful-32x", "Faithful 32x", "1.21.1-r4", 18_400_000, { kind: "resourcepack" }),
     e("complementary-reimagined", "Complementary Reimagined", "5.4", 640_000, { kind: "shaderpack" }),
   ],
   "vanilla-plus": [
-    e("fabric-api", "Fabric API", "0.92.2+1.20.1", 2_100_000, { side: "both", dependency: true }),
+    e("fabric-api", "Fabric API", "0.92.2+1.20.1", 2_100_000, { dependency: true }),
     e("sodium", "Sodium", "0.5.11", 1_010_000),
-    e("lithium", "Lithium", "0.11.2", 640_000, { side: "both" }),
+    e("lithium", "Lithium", "0.11.2", 640_000),
     e("continuity", "Continuity", "3.0.0", 410_000),
-    e("terralith", "Terralith", "2.5.4", 3_200_000, { kind: "datapack", side: "server" }),
+    e("terralith", "Terralith", "2.5.4", 3_200_000, { kind: "datapack" }),
   ],
   "shader-lab": [
-    e("fabric-api", "Fabric API", "0.115.0+1.21.1", 2_310_000, { side: "both", dependency: true }),
+    e("fabric-api", "Fabric API", "0.115.0+1.21.1", 2_310_000, { dependency: true }),
     e("sodium", "Sodium", "0.6.6", 1_250_000),
     e("iris", "Iris Shaders", "1.8.1", 2_870_000),
     e("complementary-reimagined", "Complementary Reimagined", "5.4", 640_000, { kind: "shaderpack" }),
@@ -214,14 +243,14 @@ interface Session {
   agent: AgentStatus | null;
   token: number;
   ticker?: number;
-  logId: number;
+  lines: RawLine[];
 }
 const sessions = new Map<string, Session>();
 const session = (packId: string): Session => {
   let s = sessions.get(packId);
   if (!s) {
     const pack = findPack(packId);
-    s = { state: { status: "stopped", profile: pack.profiles[0] }, agent: null, token: 0, logId: 0 };
+    s = { state: { status: "stopped", profile: pack.profiles[0] }, agent: null, token: 0, lines: [] };
     sessions.set(packId, s);
   }
   return s;
@@ -235,7 +264,10 @@ function findPack(packId: string): Pack {
 
 function log(packId: string, level: LogLevel, source: string, text: string) {
   const s = session(packId);
-  emit({ type: "log", packId, lines: [{ id: s.logId++, t: Date.now(), level, source, text }] });
+  const clock = new Date().toLocaleTimeString([], { hour12: false });
+  const lines = text.split("\n").map((l, i) => ({ seq: s.lines.length + i, text: source === "mcpack" ? `[mcpack] ${l}` : i ? l : `[${clock}] [${source}/${level.toUpperCase()}]: ${l}` }));
+  s.lines.push(...lines);
+  if (s.state.session) emit({ type: "log", packId, session: s.state.session, t: Date.now(), lines });
 }
 
 function setState(packId: string, patch: Partial<InstanceState>) {
@@ -292,7 +324,8 @@ async function runLaunch(pack: Pack, profile: string) {
   const id = pack.id;
   const items = content[id]?.length ?? 0;
 
-  setState(id, { status: "preparing", profile, phase: "resolve", progress: undefined, detail: "Checking pack.lock", exitCode: undefined });
+  s.lines = [];
+  setState(id, { status: "preparing", profile, session: `s-${token}-${id}`, phase: "resolve", progress: undefined, detail: "Checking pack.lock", exit: undefined, problem: undefined });
   log(id, "info", "mcpack", `Launching ${pack.name} (${profile}) — Minecraft ${pack.minecraft}, Fabric ${pack.loaderVersion}`);
   await sleep(600);
   if (!alive()) return;
@@ -317,7 +350,7 @@ async function runLaunch(pack: Pack, profile: string) {
     ["info", "main", `Loading ${items + 48} mods`],
     ["warn", "main", "Mod 'sodium' recommends a newer version of 'fabric-api'"],
     ["info", "main", "SpongePowered MIXIN Subsystem Version=0.8.7"],
-    ["info", "Render thread", "Setting user: " + config.username],
+    ["info", "Render thread", `Setting user: ${config.username}`],
     ["info", "Render thread", "Backend library: LWJGL version 3.3.3"],
     ["info", "Render thread", "OpenGL 4.6 — reloading ResourceManager: vanilla, fabric"],
     ["info", "Render thread", "Sound engine started"],
@@ -330,10 +363,14 @@ async function runLaunch(pack: Pack, profile: string) {
   }
 
   const port = 49_152 + Math.floor(Math.random() * 10_000);
-  setState(id, { phase: "agent", detail: "Waiting for agent" });
-  await sleep(700);
+  setState(id, { phase: "agent", detail: "Loading the mods" });
+  await sleep(3500);
   if (!alive()) return;
-  log(id, "info", "mcpack-agent", `listening on 127.0.0.1:${port}`);
+  if (broken.has(id)) {
+    log(id, "error", "main", "Reported exception thrown!\njava.lang.NoClassDefFoundError: me/shedaniel/clothconfig2/api/ConfigBuilder\n\tat com.example.continuity.ConfigScreen.build(ConfigScreen.java:42)\n\tat net.minecraft.client.main.Main.main(Main.java:214)\nCaused by: java.lang.ClassNotFoundException: me.shedaniel.clothconfig2.api.ConfigBuilder");
+    return endSession(id, 1);
+  }
+  log(id, "info", "mcpack", `agent is listening on 127.0.0.1:${port}`);
 
   s.agent = {
     minecraft: pack.minecraft,
@@ -364,10 +401,12 @@ function endSession(packId: string, exitCode: number) {
   if (s.ticker) clearInterval(s.ticker);
   s.ticker = undefined;
   s.agent = null;
-  const wasUp = s.state.status !== "stopped";
-  setState(packId, { status: "stopped", phase: undefined, progress: undefined, detail: undefined, pid: undefined, agentPort: undefined, hotswapPort: undefined, startedAt: undefined, exitCode });
+  if (s.state.pid != null) log(packId, "info", "mcpack", `the game ended with code ${exitCode}`);
+  setState(packId, {
+    status: exitCode ? "crashed" : "stopped", phase: undefined, progress: undefined, detail: undefined, pid: undefined, agentPort: undefined, hotswapPort: undefined, startedAt: undefined,
+    exit: s.state.pid != null ? `with code ${exitCode}` : undefined,
+  });
   emit({ type: "agent", packId, status: null });
-  if (wasUp) log(packId, "info", "mcpack", `Process exited with code ${exitCode}`);
 }
 
 function requireAgent(packId: string): AgentStatus {
@@ -470,6 +509,10 @@ function simulateChange(pack: Pack) {
 
 export const mockBackend: Backend = {
   async info() {
+    if (location.hash === "#fail") {
+      location.hash = "";
+      throw new BackendError("start", "io error at C:\\Users\\you\\AppData\\Roaming\\mcpack: Access is denied. (os error 5)");
+    }
     return { version: "0.1.0", home: "C:\\Users\\you\\AppData\\Roaming\\mcpack", mode: "mock" };
   },
 
@@ -478,9 +521,9 @@ export const mockBackend: Backend = {
     return packs.map((p) => ({ ...p }));
   },
 
-  async minecraftVersions() {
+  async minecraftVersions(snapshots) {
     await sleep(150);
-    return ["26.3", "26.2", "26.1", "1.21.11", "1.21.4", "1.21.1", "1.20.6", "1.20.4", "1.20.1", "1.19.4", "1.18.2", "1.16.5", "1.12.2", "1.8.9", "1.7.10"];
+    return [...(snapshots ? ["26.4-snapshot-2", "26.4-snapshot-1"] : []), "26.3", "26.2", "26.1", "1.21.11", "1.21.4", "1.21.1", "1.20.6", "1.20.4", "1.20.1", "1.19.4", "1.18.2", "1.16.5", "1.12.2", "1.8.9", "1.7.10"];
   },
 
   createPack(input) {
@@ -491,27 +534,28 @@ export const mockBackend: Backend = {
       if (packs.some((p) => p.id === id)) throw new BackendError("invalid", `invalid input: a pack named '${id}' already exists`);
       const pack: Pack = {
         id, name: input.name.trim(), path: `C:\\packs\\${id}`, minecraft: input.minecraft, loader: input.loader,
-        loaderVersion: input.loader === "vanilla" ? "" : "0.16.9", profiles: ["client"], lock: "synced", pendingChanges: 0, watch: false,
+        loaderVersion: input.loader === "vanilla" ? "" : "0.16.9", profiles: ["client"], lock: "synced", watch: false,
       };
       packs.push(pack);
-      content[id] = input.loader === "fabric" ? [e("fabric-api", "Fabric API", "0.115.0+1.21.1", 2_310_000, { side: "both" })] : [];
+      content[id] = input.loader === "fabric" ? [e("fabric-api", "Fabric API", "0.115.0+1.21.1", 2_310_000)] : [];
       emit({ type: "packs", packs: packs.map((p) => ({ ...p })) });
       return pack;
     });
   },
 
-  async content(packId) {
+  async details(packId) {
     findPack(packId);
     await sleep(100);
-    return [...(content[packId] ?? [])];
+    return details(packId);
   },
 
-  async search(packId, query, kind: ContentKind) {
+  async search(_packId, query, kind: ContentKind, source) {
     await sleep(260);
+    if (source === "curseforge" && !config.curseforge_api_key)
+      throw new BackendError("config", "missing configuration: CurseForge only answers launchers with an API key. Get a free one at https://console.curseforge.com and enter it in Settings");
     const q = query.trim().toLowerCase();
-    const have = new Set((content[packId] ?? []).map((c) => c.slug));
     return catalog
-      .filter((c) => c.kind === kind && !have.has(c.slug))
+      .filter((c) => c.kind === kind && c.source === source)
       .filter((c) => !q || c.name.toLowerCase().includes(q) || c.slug.includes(q) || c.description.toLowerCase().includes(q))
       .sort((a, b) => b.downloads - a.downloads);
   },
@@ -525,9 +569,9 @@ export const mockBackend: Backend = {
         throw new BackendError("config", "missing configuration: CurseForge API key (set it in Settings)");
       const list = content[packId] ?? (content[packId] = []);
       const i = list.findIndex((c) => c.slug === item.slug);
-      if (i >= 0) list[i] = { ...list[i], version: v, update: hit && hit.latest !== v ? hit.latest : undefined };
+      if (i >= 0) list[i] = { ...list[i], version: v };
       else list.push(e(item.slug, item.name ?? hit?.name ?? item.slug, v, 900_000, { kind: item.kind, source: item.source }));
-      emit({ type: "content", packId, content: [...list] });
+      emit({ type: "content", packId, details: details(packId) });
     });
   },
 
@@ -535,7 +579,7 @@ export const mockBackend: Backend = {
     const pack = findPack(packId);
     await sleep(350);
     const cur = (content[packId] ?? []).find((c) => c.slug === item.slug);
-    const latest = cur?.update ?? catalog.find((c) => c.slug === item.slug)?.latest ?? cur?.version ?? "1.0.0";
+    const latest = newer[item.slug] ?? catalog.find((c) => c.slug === item.slug)?.latest ?? cur?.version ?? "1.0.0";
     // Count the last numeric component down to fabricate a history.
     const m = /^(.*?)(\d+)([^\d]*)$/.exec(latest);
     const day = 86_400_000;
@@ -567,7 +611,7 @@ export const mockBackend: Backend = {
       const slug = filename.replace(/\.(jar|zip)$/i, "");
       if (list.some((c) => c.slug === slug)) throw new BackendError("invalid", `invalid input: '${slug}' is already in the pack`);
       list.push(e(slug, slug, "local", 420_000, { kind: input.kind, source: "local" }));
-      emit({ type: "content", packId, content: [...list] });
+      emit({ type: "content", packId, details: details(packId) });
     });
   },
 
@@ -588,25 +632,72 @@ export const mockBackend: Backend = {
     window.open(url, "_blank", "noopener");
   },
 
-  async openFolder() {
-    // No file manager in the browser preview.
-  },
+  // No file manager in the browser preview.
+  async openFolder() {},
+  async openHome() {},
 
   removeContent(packId, slug) {
+    const user = (content[packId] ?? []).find((c) => c.deps?.includes(slug));
+    if (user) return Promise.reject(new BackendError("invalid", `invalid input: '${slug}' is only there because ${user.name} needs it, and stays as long as that does`));
     return track("pack_remove", packId, `Removed ${slug}`, { slug }, async () => {
       await sleep(250);
       content[packId] = (content[packId] ?? []).filter((c) => c.slug !== slug);
-      emit({ type: "content", packId, content: [...content[packId]] });
+      emit({ type: "content", packId, details: details(packId) });
     });
   },
 
-  updateContent(packId, slug) {
-    const entry = (content[packId] ?? []).find((c) => c.slug === slug);
-    return track("pack_set", packId, `Updated ${slug} to ${entry?.update}`, { slug, version: entry?.update }, async () => {
-      await sleep(600);
-      if (!entry?.update) throw new BackendError("invalid", `invalid input: no update available for '${slug}'`);
-      content[packId] = content[packId].map((c) => (c.slug === slug ? { ...c, version: c.update!, update: undefined } : c));
-      emit({ type: "content", packId, content: [...content[packId]] });
+  async checkUpdates(packId) {
+    await sleep(900);
+    return (content[packId] ?? []).filter((c) => newer[c.slug] && newer[c.slug] !== c.version).map((c) => ({ key: c.key, name: c.name, from: c.version, to: newer[c.slug] }));
+  },
+
+  updateContent(packId, ids) {
+    return track("update", packId, `Updated ${ids.join(", ")}`, { ids }, async () => {
+      await sleep(900);
+      content[packId] = content[packId].map((c) => (ids.includes(c.key) ? { ...c, version: newer[c.slug] ?? c.version } : c));
+      emit({ type: "content", packId, details: details(packId) });
+    });
+  },
+
+  setMemory(packId, mb) {
+    return track("pack_set", packId, `Set jvm.memory = ${mb}`, { path: "jvm.memory", value: mb }, async () => {
+      await sleep(150);
+      memory[packId] = mb ?? undefined;
+      emit({ type: "content", packId, details: details(packId) });
+    });
+  },
+
+  check(packId) {
+    return track("check", packId, "check", {}, async () => {
+      await sleep(900);
+      const problems: Problem[] = broken.has(packId)
+        ? [{ kind: "missing_dependency", severity: "error", message: "Continuity needs Cloth Config, which is not in the pack", mods: ["continuity", "cloth-config"], suggestion: "add it: pack_add id=cloth-config", files: ["mods/continuity-3.0.0.jar"] }]
+        : [];
+      return { ok: !problems.length, problems, mods_scanned: content[packId]?.length ?? 0 };
+    });
+  },
+
+  doctor(packId) {
+    return track("doctor", packId, "doctor", {}, async () => {
+      await sleep(1600);
+      if (!broken.delete(packId)) return { ok: true, actions: [], remaining: [] };
+      content[packId].push(e("cloth-config", "Cloth Config API", "11.1.136+fabric", 1_100_000));
+      emit({ type: "content", packId, details: details(packId) });
+      return {
+        ok: true, after_crash: true, remaining: [],
+        actions: [{ kind: "add_dependency", target: "cloth-config", reason: "Continuity needs Cloth Config, which is not in the pack", applied: true }],
+      };
+    });
+  },
+
+  repair(packId) {
+    return track("repair", packId, "repair", {}, async () => {
+      for (let i = 0; i <= 10; i++) {
+        emit({ type: "work", packId, work: { tool: "repair", phase: "download", progress: i / 10, detail: `reading the files of the game: ${i * 412} of 4120` } });
+        await sleep(160);
+      }
+      emit({ type: "work", packId, work: null });
+      return { ok: false, checked: 4120, replaced: 2, content: ["sodium-0.6.5.jar"] };
     });
   },
 
@@ -615,7 +706,6 @@ export const mockBackend: Backend = {
     return track("resolve", packId, "Resolved pack.lock", { pack: pack.path }, async () => {
       await sleep(1100);
       pack.lock = "synced";
-      pack.pendingChanges = 0;
       emit({ type: "packs", packs: packs.map((p) => ({ ...p })) });
     });
   },
@@ -649,33 +739,45 @@ export const mockBackend: Backend = {
       endSession(packId, 0);
       await runLaunch(pack, profile);
       watchEvent(pack, ["mods/"], { action: "restarted", restart_reasons: ["restart requested"] });
+      return [];
     });
   },
 
   // No file pickers in a browser tab: pretend the user chose something.
   async pickImportFile() {
-    return "C:\\Users\\you\\Downloads\\Fabulously Optimized 6.2.0.mrpack";
+    return "C:\\Users\\you\\Downloads\\50 Days Later V2.2 1.12.2.zip";
   },
 
   importPack(file) {
     return track("import_pack", undefined, "Imported pack", { file }, async () => {
-      await sleep(1200);
+      for (let i = 0; i <= 12; i++) {
+        emit({ type: "work", packId: "new", work: { tool: "import_pack", phase: "resolve", progress: i < 4 ? undefined : i / 12, detail: i < 4 ? "unpacking" : `looking up the mods: ${i * 4} of 48` } });
+        await sleep(180);
+      }
+      emit({ type: "work", packId: "new", work: null });
       const name = (file.split(/[\\/]/).pop() ?? "Imported").replace(/\.(mrpack|zip)$/i, "");
       const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "imported";
       let id = base;
       for (let n = 2; packs.some((p) => p.id === id); n++) id = `${base}-${n}`;
       const pack: Pack = {
-        id, name, path: `C:\\packs\\${id}`, minecraft: "1.21.1", loader: "fabric", loaderVersion: "0.16.9",
-        profiles: ["client"], lock: "synced", pendingChanges: 0, watch: false,
+        id, name, path: `C:\\packs\\${id}`, minecraft: "1.12.2", loader: "forge", loaderVersion: "14.23.5.2860",
+        profiles: ["default"], lock: "synced", watch: false,
       };
       packs.push(pack);
-      content[id] = [
-        e("fabric-api", "Fabric API", "0.115.0+1.21.1", 2_310_000, { side: "both", dependency: true }),
-        e("sodium", "Sodium", "0.6.6", 1_250_000),
-        e("lithium", "Lithium", "0.14.3", 720_000, { side: "both" }),
-      ];
+      content[id] = ["Just Enough Items (JEI)", "MixinBooter", "Scape and Run: Parasites", "Tinkers Construct", "Tinkers' Disassembler", "The Camping Mod", "Lost Cities"].map((n, i) =>
+        e(n.toLowerCase().replace(/[^a-z]+/g, "-"), n, `1.12.2-${i + 1}.4.2`, 900_000 + i * 411_000, { source: "curseforge", pinned: true, manual: n.includes("Disassembler") }),
+      );
+      const files = [{ name: "Tinkers' Disassembler", filename: "TinkersDisassembler-1.12.2-1.2.2.jar", page_url: "https://www.curseforge.com/minecraft/mc-mods/tinkers-disassembler/files/3039936" }];
+      missing.set(id, files);
       emit({ type: "packs", packs: packs.map((p) => ({ ...p })) });
-      return { pack: { ...pack }, warnings: [] as string[] };
+      const needsKey = !config.curseforge_api_key;
+      return {
+        pack: { ...pack }, mods: 48, ready: false, manual: needsKey ? [] : files,
+        todo: needsKey
+          ? ["The mods are not installed yet: CurseForge only answers launchers with an API key. Get a free one at https://console.curseforge.com and enter it in Settings. After that, launch the pack (or resolve it again)."]
+          : [`1 file can only be downloaded by hand: ${files[0].filename}`],
+        warnings: ["2 mods are switched off in the archive and were added as optional: Entity Culling, Extra TAN"],
+      };
     }, (r) => `Imported ${r.pack.name}`);
   },
 
@@ -697,24 +799,42 @@ export const mockBackend: Backend = {
     return Object.fromEntries([...sessions].map(([id, s]) => [id, s.state]));
   },
 
-  launch(packId, profile) {
+  launch(packId, profile, allowMissing) {
     const pack = findPack(packId);
     return track("launch", packId, `Launched profile ${profile}`, { pack: pack.path, profile }, async () => {
       const s = session(packId);
+      const files = missing.get(packId);
+      if (files && !allowMissing) {
+        await sleep(700);
+        throw new BackendError("manual_download", `1 file can only be downloaded by hand: ${files[0].filename}`, files);
+      }
       if (s.state.status === "running" || s.state.status === "preparing" || s.state.status === "stopping")
         throw new BackendError("launch", "launch failed: a session is already active for this profile");
-      await runLaunch(pack, profile);
-      if (session(packId).state.status !== "running") return { cancelled: true };
-      return { pid: s.state.pid, agent_port: s.state.agentPort };
-    }, (r) => ("cancelled" in r ? "Launch cancelled" : `Launched profile ${profile}`)).then(() => undefined);
-  },
-
-  stop(packId) {
-    return track("stop", packId, "Stopped session", { pack: findPack(packId).path }, async () => {
-      await sleep(600);
-      endSession(packId, 0);
+      // Like the real one, this is done when the game's process has started.
+      void runLaunch(pack, profile);
+      const state = () => session(packId).state;
+      while (state().status === "preparing" && state().pid == null) await sleep(50);
+      if (state().status === "stopped") throw new BackendError("cancelled", "the launch was cancelled");
+      return files ? [`${files[0].name} (${files[0].filename}) is missing; the game starts without it`] : [];
     });
   },
+
+  stop(packId, atOnce) {
+    return track("stop", packId, "Stopped session", { pack: findPack(packId).path }, async () => {
+      const s = session(packId);
+      if (s.state.pid != null) setState(packId, { status: "stopping", detail: undefined });
+      const token = s.token;
+      for (let i = 0; !atOnce && s.state.pid != null && i < (packId === "shader-lab" ? 120 : 8); i++) await sleep(100);
+      if (s.token === token) endSession(packId, 0);
+    });
+  },
+
+  async lastLog(packId) {
+    const s = session(packId);
+    return s.state.session ? { session: s.state.session, t: Date.now(), lines: [...s.lines] } : null;
+  },
+
+  screenshot: (packId) => mockBackend.agent(packId, "screenshot"),
 
   agent<T>(packId: string, method: string, params: Record<string, unknown> = {}) {
     const tool = { command: "game_command", reload_resources: "reload", reload_datapacks: "reload" }[method] ?? method;
@@ -800,7 +920,8 @@ export const mockBackend: Backend = {
   exportGraph: () => sleep(200).then(() => undefined),
   async runtime(source) {
     await sleep(300);
-    return mockRuntime("session", "pack" in source && session(source.pack).state.status === "running");
+    const status = "pack" in source ? session(source.pack).state.status : "stopped";
+    return mockRuntime("session", status === "running", status === "crashed");
   },
   runtimeSample(packId, _profile, seconds) {
     return track("runtime_sample", packId, `Sample ${seconds} s`, { seconds }, async () => {
@@ -824,17 +945,18 @@ export const mockBackend: Backend = {
     return [...activity];
   },
 
+  // Like the core, it does not give the key itself away.
   async getConfig() {
-    return { ...config };
+    return { ...config, curseforge_api_key: config.curseforge_api_key && "<set>" };
   },
 
-  async saveConfig(cfg) {
+  async saveConfig(patch) {
     await sleep(150);
-    config = { ...cfg };
+    if (patch.username && patch.username.length > 16) throw new BackendError("invalid", "invalid input: a player name has 1 to 16 characters");
+    config = { ...config, ...patch };
   },
 
-  subscribe(fn) {
+  async subscribe(fn) {
     listeners.add(fn);
-    return () => listeners.delete(fn);
   },
 };

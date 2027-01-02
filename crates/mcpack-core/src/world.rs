@@ -60,11 +60,25 @@ impl Tag {
     }
 }
 
+/// Java's "modified UTF-8": characters beyond U+FFFF (emoji) are written as two halves of three bytes
+/// each, and zero as two bytes. The game refuses the whole world if it finds the usual form.
 fn write_str(out: &mut Vec<u8>, s: &str) {
-    // NBT uses modified UTF-8; plain UTF-8 is identical for the text we write.
-    let b = s.as_bytes();
+    let mut b: Vec<u8> = Vec::new();
+    for unit in s.encode_utf16() {
+        let u = unit as u32;
+        let n = b.len();
+        match u {
+            1..=0x7F => b.push(u as u8),
+            0 | 0x80..=0x7FF => b.extend([0xC0 | (u >> 6) as u8, 0x80 | (u & 0x3F) as u8]),
+            _ => b.extend([0xE0 | (u >> 12) as u8, 0x80 | (u >> 6 & 0x3F) as u8, 0x80 | (u & 0x3F) as u8]),
+        }
+        if b.len() > u16::MAX as usize {
+            b.truncate(n);
+            break;
+        }
+    }
     out.extend_from_slice(&(b.len() as u16).to_be_bytes());
-    out.extend_from_slice(b);
+    out.extend_from_slice(&b);
 }
 
 fn game_type(mode: &str) -> Result<i32> {
@@ -163,5 +177,21 @@ mod tests {
         assert_eq!(*nbt.last().unwrap(), 0);
         assert!(create(dir.path(), &w).is_err());
         assert!(game_type("hardcore").is_err());
+    }
+
+    #[test]
+    fn names_the_way_java_writes_them() {
+        let of = |s: &str| {
+            let mut v = Vec::new();
+            write_str(&mut v, s);
+            v
+        };
+        assert_eq!(of("aä"), [0, 3, b'a', 0xC3, 0xA4]);
+        // U+1F600 is D83D DE00 in Java.
+        assert_eq!(of("\u{1F600}"), [0, 6, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]);
+        assert_eq!(of("\0"), [0, 2, 0xC0, 0x80]);
+        assert_eq!(of("\u{20AC}"), [0, 3, 0xE2, 0x82, 0xAC]);
+        let long = of(&"x".repeat(100_000));
+        assert_eq!((long.len(), &long[..2]), (65_537, &[0xFF, 0xFF][..]));
     }
 }

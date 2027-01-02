@@ -4,7 +4,7 @@ import { App } from "./App";
 import { useStore } from "./store";
 import "./styles.css";
 
-void useStore.getState().init();
+void useStore.getState().start();
 
 // A desktop app shouldn't offer the browser's page menu (Back, Reload, View source).
 window.addEventListener("contextmenu", (e) => {

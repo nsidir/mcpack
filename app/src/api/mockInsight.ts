@@ -169,7 +169,7 @@ function phase(kind: PhaseReport["name"], ms: number, threads: [string, number, 
   };
 }
 
-export function mockRuntime(kind: "session" | "sample", running: boolean): RuntimeReport {
+export function mockRuntime(kind: "session" | "sample", running: boolean, crashed = false): RuntimeReport {
   const now = Date.now();
   const n = 120;
   const t_ms = Array.from({ length: n }, (_, i) => i * 5000);
@@ -202,6 +202,14 @@ export function mockRuntime(kind: "session" | "sample", running: boolean): Runti
       threads: [["Render thread", t_ms.map((_, i) => (i < 12 ? 0.95 : 0.78 + ((i * 13) % 17) / 100))], ["Server thread", t_ms.map((_, i) => (i < 12 ? 0 : 0.4 + ((i * 7) % 15) / 100))], ["Chunk Render Task Executor", t_ms.map((_, i) => (i < 12 ? 0 : 1.6 / (1 + ((i - 12) % 30))))]],
       marks: [[0, "startup", ""], [60_000, "world", "test|overworld"]],
     },
+    log: crashed
+      ? {
+          summary: "the game crashed: java.lang.NoClassDefFoundError: me/shedaniel/clothconfig2/api/ConfigBuilder",
+          problems: [{ kind: "missing_class", severity: "error", message: "Continuity needs a class of Cloth Config, which is not in the pack", mods: ["cloth-config", "continuity"], suggestion: "add Cloth Config", evidence: ["java.lang.NoClassDefFoundError: me/shedaniel/clothconfig2/api/ConfigBuilder", "at com.example.continuity.ConfigScreen.build(ConfigScreen.java:42)"] }],
+          crash_report: "C:\\packs\\vanilla-plus\\run\\client\\crash-reports\\crash-2027-01-02_00.53.44-client.txt",
+          crash_description: "Initializing game",
+        }
+      : undefined,
     recordings: [{ file: "1.json", started_ms: now - 600_000, kind: "session", bytes: 300_000 }, ...(kind === "sample" ? [{ file: "sample-1.json", started_ms: now, kind: "sample" as const, bytes: 40_000 }] : [])],
   };
 }

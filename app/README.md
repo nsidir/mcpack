@@ -27,9 +27,10 @@ pnpm build        # type-check + production bundle only
 
 Inside the desktop shell the UI talks to the real launcher: `src-tauri/src/main.rs` links
 `mcpack-core` and exposes `mcpack_call(tool, args)` (same tool names as `mcpack call` and MCP;
-errors reject with `{ code, message }`) plus the `mcpack://event` stream (instance state with
-launch phases and download progress, batched logs, live agent status, pack/content refreshes,
-activity). Games and tool calls from other processes, such as an AI agent's `mcpack serve`,
+errors reject with `{ code, message, details? }`), `mcpack_instances`, `mcpack_log`, `mcpack_image` and
+`mcpack_open_home`, plus the `mcpack://event` stream, which `src-tauri/src/bridge.rs` makes from what the
+core reports (instance state with launch phases and progress, batched logs, live agent status,
+pack/content refreshes, activity). The launcher's own log is `<MCPACK_HOME>/logs/launcher.log`. Games and tool calls from other processes, such as an AI agent's `mcpack serve`,
 are picked up from `<MCPACK_HOME>/sessions/` and `activity.jsonl`, so they appear here too.
 
 `pnpm dev` in a plain browser tab uses the simulated backend (`src/api/mock.ts`). To force the
@@ -37,7 +38,7 @@ simulation inside the shell, set `VITE_MCPACK_BACKEND=mock`.
 
 ## Keyboard
 
-`Ctrl+K` command palette · `Ctrl+Enter` launch · `Ctrl+1…4` pack tabs · `Ctrl+,` settings
+`Ctrl+K` command palette · `Ctrl+Enter` launch · `Ctrl+1…6` pack tabs · `Ctrl+,` settings
 
 ## Icon
 

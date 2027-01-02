@@ -14,8 +14,17 @@ pub struct ClassInfo {
     /// Asks the loader whether some mod is present (`ModList.isLoaded`, `isModLoaded`, …).
     pub checks_mods: bool,
     pub mixin: bool,
-    /// `@Mod(modid = …, name = …, version = …, dependencies = …)` of old Forge (or just the id).
-    pub forge_mod: Option<ForgeMod>,
+    pub forge: OldForge,
+}
+
+/// What Forge up to 1.12 finds in classes rather than in files.
+#[derive(Debug, Default, Clone)]
+pub struct OldForge {
+    /// `@Mod(modid = …, name = …, version = …, dependencies = …)` (or just the id).
+    pub mods: Vec<ForgeMod>,
+    /// Ids that count as present besides: `@API(provides = …)`, and what may be the id of a mod that a
+    /// core mod declares in its code.
+    pub provides: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -24,6 +33,8 @@ pub struct ForgeMod {
     pub name: Option<String>,
     pub version: Option<String>,
     pub dependencies: Option<String>,
+    /// `acceptedMinecraftVersions`
+    pub minecraft: Option<String>,
 }
 
 struct Reader<'a> {
@@ -92,52 +103,95 @@ fn dotted_class(s: &str) -> Option<String> {
     (!is_platform_class(&n)).then_some(n)
 }
 
+struct Pool<'a> {
+    utf: Vec<Option<&'a [u8]>>,
+    /// Where the name of each class is.
+    classes: Vec<usize>,
+    strings: Vec<usize>,
+}
+
+impl<'a> Pool<'a> {
+    /// The constant pool; afterwards the reader stands at the access flags.
+    fn read(r: &mut Reader<'a>) -> Option<Self> {
+        if r.u4()? != 0xCAFE_BABE {
+            return None;
+        }
+        r.take(4)?;
+        let count = r.u2()?;
+        let mut p = Pool { utf: vec![None; count.max(1)], classes: vec![0; count.max(1)], strings: vec![] };
+        let mut i = 1;
+        while i < count {
+            match r.u1()? {
+                1 => {
+                    let n = r.u2()?;
+                    p.utf[i] = Some(r.take(n)?);
+                }
+                3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => {
+                    r.take(4)?;
+                }
+                5 | 6 => {
+                    r.take(8)?;
+                    i += 1;
+                }
+                7 => p.classes[i] = r.u2()?,
+                8 => p.strings.push(r.u2()?),
+                16 | 19 | 20 => {
+                    r.take(2)?;
+                }
+                15 => {
+                    r.take(3)?;
+                }
+                _ => return None,
+            }
+            i += 1;
+        }
+        Some(p)
+    }
+
+    fn text(&self, i: usize) -> Option<std::borrow::Cow<'a, str>> {
+        self.utf.get(i).copied().flatten().map(String::from_utf8_lossy)
+    }
+
+    fn class(&self, i: usize) -> Option<String> {
+        self.text(*self.classes.get(i)?).map(|c| c.into_owned())
+    }
+
+    fn string(&self, i: usize) -> Option<String> {
+        self.text(i).map(|s| s.into_owned())
+    }
+}
+
+/// The superclass and the interfaces of a class.
+pub fn supertypes(bytes: &[u8]) -> Option<Vec<String>> {
+    let mut r = Reader { b: bytes, i: 0 };
+    let pool = Pool::read(&mut r)?;
+    r.take(4)?; // access flags, this class
+    let mut out = Vec::from_iter(pool.class(r.u2()?));
+    for _ in 0..r.u2()? {
+        out.extend(pool.class(r.u2()?));
+    }
+    Some(out)
+}
+
+/// What old Forge finds in a class, without everything else [`parse`] reads.
+pub fn old_forge(bytes: &[u8]) -> Option<OldForge> {
+    let mut r = Reader { b: bytes, i: 0 };
+    let pool = Pool::read(&mut r)?;
+    r.take(4)?;
+    Some(forge_things(&mut r, &pool))
+}
+
 pub fn parse(bytes: &[u8]) -> Option<ClassInfo> {
     let mut r = Reader { b: bytes, i: 0 };
-    if r.u4()? != 0xCAFE_BABE {
-        return None;
-    }
-    r.take(4)?;
-    let count = r.u2()?;
-    let mut utf: Vec<Option<&[u8]>> = vec![None; count.max(1)];
-    let mut classes: Vec<usize> = vec![0; count.max(1)];
-    let mut strings: Vec<usize> = Vec::new();
-    let mut i = 1;
-    while i < count {
-        match r.u1()? {
-            1 => {
-                let n = r.u2()?;
-                utf[i] = Some(r.take(n)?);
-            }
-            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => {
-                r.take(4)?;
-            }
-            5 | 6 => {
-                r.take(8)?;
-                i += 1;
-            }
-            7 => classes[i] = r.u2()?,
-            8 => strings.push(r.u2()?),
-            16 | 19 | 20 => {
-                r.take(2)?;
-            }
-            15 => {
-                r.take(3)?;
-            }
-            _ => return None,
-        }
-        i += 1;
-    }
-    let text = |i: usize| utf.get(i).copied().flatten().map(String::from_utf8_lossy);
+    let pool = Pool::read(&mut r)?;
     r.take(2)?; // access flags
     let this = r.u2()?;
-    let mut info = ClassInfo { name: text(*classes.get(this)?)?.into_owned(), ..Default::default() };
+    let mut info = ClassInfo { name: pool.class(this)?, ..Default::default() };
 
     let mut is_loader_api = false;
     let (mut asks, mut asks_loaded) = (false, false);
-    let mut annotated_mod = false;
-    for c in classes.iter().filter(|c| **c != 0) {
-        let Some(n) = text(*c) else { continue };
+    for c in pool.classes.iter().filter(|c| **c != 0) {
+        let Some(n) = pool.text(*c) else { continue };
         if n.starts_with('[') {
             descriptor_classes(&n, &mut info.refs);
         } else {
@@ -152,12 +206,11 @@ pub fn parse(bytes: &[u8]) -> Option<ClassInfo> {
             }
         }
     }
-    for u in utf.iter().flatten() {
+    for u in pool.utf.iter().flatten() {
         match *u {
             b"isModLoaded" => asks = true,
             b"isLoaded" | b"getModFileById" | b"getModContainerById" | b"getModContainer" | b"getIndexedModList" => asks_loaded = true,
             b"Lorg/spongepowered/asm/mixin/Mixin;" => info.mixin = true,
-            b"Lnet/minecraftforge/fml/common/Mod;" | b"Lcpw/mods/fml/common/Mod;" => annotated_mod = true,
             _ => {}
         }
         if u.len() > 4000 {
@@ -171,8 +224,8 @@ pub fn parse(bytes: &[u8]) -> Option<ClassInfo> {
         }
     }
     info.checks_mods = asks || (asks_loaded && is_loader_api);
-    for s in strings {
-        if let Some(t) = text(s) {
+    for s in &pool.strings {
+        if let Some(t) = pool.text(*s) {
             if t.len() >= 2 && t.len() <= 200 {
                 info.strings.push(t.into_owned());
             }
@@ -184,15 +237,56 @@ pub fn parse(bytes: &[u8]) -> Option<ClassInfo> {
     info.refs.retain(|n| *n != me);
     info.strings.sort();
     info.strings.dedup();
-    if annotated_mod {
-        info.forge_mod = forge_mod(&mut r, &utf);
-    }
+    info.forge = forge_things(&mut r, &pool);
     Some(info)
 }
 
-/// Read `@Mod` from the class attributes; the reader stands right after `this_class`.
-fn forge_mod(r: &mut Reader, utf: &[Option<&[u8]>]) -> Option<ForgeMod> {
-    let text = |i: usize| utf.get(i).copied().flatten().map(|b| String::from_utf8_lossy(b).into_owned());
+/// The reader stands right after `this_class`.
+fn forge_things(r: &mut Reader, pool: &Pool) -> OldForge {
+    let mut out = OldForge::default();
+    let (mut annotated, mut container) = (false, false);
+    for u in pool.utf.iter().flatten() {
+        match *u {
+            b"Lnet/minecraftforge/fml/common/Mod;" | b"Lcpw/mods/fml/common/Mod;" | b"Lnet/minecraftforge/fml/common/API;" | b"Lcpw/mods/fml/common/API;" => annotated = true,
+            b"net/minecraftforge/fml/common/DummyModContainer" | b"cpw/mods/fml/common/DummyModContainer" => container = true,
+            _ => {}
+        }
+    }
+    if annotated {
+        for (ty, values) in annotations(r, pool).unwrap_or_default() {
+            if ty.ends_with("/fml/common/Mod;") {
+                let mut m = ForgeMod::default();
+                for (key, v) in values {
+                    match key.as_str() {
+                        "modid" | "value" => m.id = v,
+                        "name" => m.name = Some(v),
+                        "version" => m.version = Some(v),
+                        "dependencies" => m.dependencies = Some(v),
+                        "acceptedMinecraftVersions" => m.minecraft = Some(v),
+                        _ => {}
+                    }
+                }
+                if !m.id.is_empty() {
+                    out.mods.push(m);
+                }
+            } else if ty.ends_with("/fml/common/API;") {
+                out.provides.extend(values.into_iter().filter(|(k, v)| k == "provides" && !v.is_empty()).map(|(_, v)| v));
+            }
+        }
+    }
+    if container {
+        // One of these is the id, which is only put together when the code runs.
+        let id = |s: &String| (2..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'|')) && s.bytes().any(|b| b.is_ascii_alphabetic());
+        out.provides.extend(pool.strings.iter().filter_map(|s| pool.string(*s)).filter(id));
+    }
+    out
+}
+
+/// The type of an annotation, and the texts in it by their names.
+type Annotation = (String, Vec<(String, String)>);
+
+/// Annotations of a class; the reader stands right after `this_class`.
+fn annotations(r: &mut Reader, pool: &Pool) -> Option<Vec<Annotation>> {
     r.u2()?; // super
     let interfaces = r.u2()?;
     r.take(interfaces * 2)?;
@@ -207,8 +301,9 @@ fn forge_mod(r: &mut Reader, utf: &[Option<&[u8]>]) -> Option<ForgeMod> {
             }
         }
     }
+    let mut out = Vec::new();
     for _ in 0..r.u2()? {
-        let name = text(r.u2()?);
+        let name = pool.text(r.u2()?);
         let n = r.u4()?;
         let body = r.take(n)?;
         if name.as_deref() != Some("RuntimeVisibleAnnotations") {
@@ -216,71 +311,66 @@ fn forge_mod(r: &mut Reader, utf: &[Option<&[u8]>]) -> Option<ForgeMod> {
         }
         let mut a = Reader { b: body, i: 0 };
         for _ in 0..a.u2()? {
-            let ty = text(a.u2()?)?;
-            let is_mod = ty.ends_with("/fml/common/Mod;");
-            let mut m = ForgeMod::default();
+            let ty = pool.string(a.u2()?)?;
+            let mut values = Vec::new();
             for _ in 0..a.u2()? {
-                let key = text(a.u2()?)?;
-                let v = element(&mut a, utf)?;
-                match key.as_str() {
-                    "modid" | "value" => m.id = v.unwrap_or_default(),
-                    "name" => m.name = v,
-                    "version" => m.version = v,
-                    "dependencies" => m.dependencies = v,
-                    _ => {}
+                let key = pool.string(a.u2()?)?;
+                if let Some(v) = element(&mut a, pool, 0)? {
+                    values.push((key, v));
                 }
             }
-            if is_mod && !m.id.is_empty() {
-                return Some(m);
-            }
+            out.push((ty, values));
         }
     }
-    None
+    Some(out)
 }
 
-/// Skip one annotation value; strings are returned.
-fn element(a: &mut Reader, utf: &[Option<&[u8]>]) -> Option<Option<String>> {
+/// Skip one annotation value; a text is returned.
+fn element(a: &mut Reader, pool: &Pool, depth: u32) -> Option<Option<String>> {
+    // Real ones are two or three levels deep; a made-up one must not use up the stack.
+    if depth > 32 {
+        return None;
+    }
     match a.u1()? {
         b's' => {
             let i = a.u2()?;
-            Some(utf.get(i).copied().flatten().map(|b| String::from_utf8_lossy(b).into_owned()))
+            return Some(pool.string(i));
         }
         b'e' => {
             a.take(4)?;
-            Some(None)
         }
         b'@' => {
             a.u2()?;
             for _ in 0..a.u2()? {
                 a.u2()?;
-                element(a, utf)?;
+                element(a, pool, depth + 1)?;
             }
-            Some(None)
         }
         b'[' => {
             for _ in 0..a.u2()? {
-                element(a, utf)?;
+                element(a, pool, depth + 1)?;
             }
-            Some(None)
         }
         _ => {
             a.take(2)?;
-            Some(None)
         }
     }
+    Some(None)
 }
 
 /// Old Forge's dependency string: `required-after:foo@[1.0,);after:bar` → (id, range, required).
+/// What only concerns servers is left out.
 pub fn forge_dependencies(s: &str) -> Vec<(String, String, bool)> {
     s.split(';')
         .filter_map(|part| {
             let (how, what) = part.trim().split_once(':')?;
             let (id, range) = what.split_once('@').unwrap_or((what, "*"));
             let id = id.trim();
-            if id.is_empty() || id == "*" {
+            let words: Vec<&str> = how.split('-').map(str::trim).collect();
+            if id.is_empty() || id == "*" || words.contains(&"server") {
                 return None;
             }
-            Some((id.to_string(), range.trim().to_string(), how.starts_with("required")))
+            Some((id.to_string(), range.trim().to_string(), words.contains(&"required")))
         })
         .collect()
 }
@@ -365,18 +455,28 @@ mod tests {
         assert_eq!(c.name, "com/a/Main");
         assert_eq!(c.refs, ["com/b/Api", "com/c/Thing", "com/d/Late", "com/e/Generic"]);
         assert_eq!(c.strings, ["create:andesite_alloy", "jei"]);
-        assert!(c.checks_mods && !c.mixin && c.forge_mod.is_none());
+        assert!(c.checks_mods && !c.mixin && c.forge.mods.is_empty() && c.forge.provides.is_empty());
     }
 
     #[test]
     fn reads_the_old_forge_mod_annotation() {
-        let b = testing::class("com/a/Old", &[], &[], &[], Some(&[("modid", "oldmod"), ("dependencies", "required-after:baubles@[1.5,);after:jei")]));
-        let m = parse(&b).unwrap().forge_mod.unwrap();
-        assert_eq!(m.id, "oldmod");
-        assert_eq!(
-            forge_dependencies(m.dependencies.as_deref().unwrap()),
-            [("baubles".to_string(), "[1.5,)".to_string(), true), ("jei".to_string(), "*".to_string(), false)]
-        );
+        let deps = "required-after:baubles@[1.5,);after:jei;required-client:x;required-server-after:y;after:*";
+        let b = testing::class("com/a/Old", &[], &[], &[], Some(&[("modid", "oldmod"), ("dependencies", deps), ("acceptedMinecraftVersions", "[1.12]")]));
+        for forge in [parse(&b).unwrap().forge, old_forge(&b).unwrap()] {
+            let m = &forge.mods[0];
+            assert_eq!((m.id.as_str(), m.minecraft.as_deref()), ("oldmod", Some("[1.12]")));
+            let deps = forge_dependencies(m.dependencies.as_deref().unwrap());
+            let deps: Vec<(&str, &str, bool)> = deps.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), *c)).collect();
+            assert_eq!(deps, [("baubles", "[1.5,)", true), ("jei", "*", false), ("x", "*", true)]);
+        }
+    }
+
+    #[test]
+    fn supertypes_and_mods_declared_in_code() {
+        // The testing class has no superclass; `this` is the first class entry.
+        let b = testing::class("com/a/Core", &["net/minecraftforge/fml/common/DummyModContainer"], &["mymod", "A Mod", "1.0", "x"], &[], None);
+        assert_eq!(old_forge(&b).unwrap().provides, ["mymod"]);
+        assert_eq!(supertypes(&b).unwrap(), Vec::<String>::new());
     }
 
     #[test]

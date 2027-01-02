@@ -37,11 +37,19 @@ impl CallContext {
     }
 }
 
+/// Do two paths mean the same folder, however they are written?
+fn same(a: &str, b: &str) -> bool {
+    util::same_path(Path::new(a), Path::new(b))
+}
+
+/// How long a world may take to open.
+const WORLD_PATIENCE: Duration = Duration::from_secs(300);
+
 /// Read-only tools that UIs poll; not journaled when called by the app.
 const QUIET: &[&str] = &[
     "app_info", "config_get", "pack_list", "pack_show", "pack_get", "profile_show", "sessions", "session_status", "logs",
     "activity", "watch_events", "watches", "minecraft_versions", "loader_versions", "agent_status", "help", "overview",
-    "mod_graph", "mod_usage", "runtime_report",
+    "mod_graph", "mod_usage", "runtime_report", "search_mods", "mod_versions", "check_updates",
 ];
 
 // ---------------------------------------------------------------- definitions
@@ -112,8 +120,9 @@ pub fn all_definitions() -> Vec<Value> {
         "channel": {"type": "string", "enum": ["release", "beta", "alpha"]},
         "url": {"type": "string", "description": "for source=url"},
         "path": {"type": "string", "description": "for source=file (relative to the pack or absolute) — great for mods you are developing"},
-        "filename": {"type": "string"},
-        "sha1": {"type": "string"},
+        "filename": {"type": "string", "description": "file name to install it under (url and file)"},
+        "folder": {"type": "string", "description": "folder inside the instance, when it is not the usual one for its kind (e.g. mods/1.12.2)"},
+        "sha1": {"type": "string", "description": "for source=url: refuse the download when it is another file"},
         "optional_deps": {"type": "boolean", "description": "also install optional dependencies"},
         "profile": {"type": "string", "description": "add to this profile only (default: base pack)"},
         "resolve": {"type": "boolean", "description": "resolve immediately (default true); the edit is rolled back if resolution fails"},
@@ -168,7 +177,7 @@ pub fn all_definitions() -> Vec<Value> {
         tool(
             "open_folder",
             "Open a pack's instance folder (game dir: mods, config, saves, logs) or the pack folder in the system file manager. Returns the path.",
-            json!({"pack": p_pack(), "profile": p_profile(), "what": {"type": "string", "enum": ["instance", "pack"], "description": "default instance"}}),
+            json!({"pack": p_pack(), "profile": p_profile(), "what": {"type": "string", "enum": ["instance", "pack", "manual"], "description": "default instance; manual: where files go that were downloaded by hand"}}),
             &["pack"],
         ),
         tool("pack_show", "Pack summary: settings, profiles, resolved content (with dependency flags), lock state, running sessions.", json!({"pack": p_pack()}), &["pack"]),
@@ -189,7 +198,7 @@ pub fn all_definitions() -> Vec<Value> {
         ),
         tool(
             "pack_remove",
-            "Remove content by id/slug/filename. Dependencies no longer needed are dropped from the lock.",
+            "Remove content by id/slug/filename. Dependencies no longer needed are dropped from the lock. Without `profile` it is taken out of the base pack or, if it is not there, out of the profiles that list it.",
             json!({"pack": p_pack(), "id": {"type": "string"}, "profile": p_profile(), "resolve": {"type": "boolean"}}),
             &["pack", "id"],
         ),
@@ -209,9 +218,19 @@ pub fn all_definitions() -> Vec<Value> {
         ),
         tool("check", "Pre-launch validation: syncs, then checks every jar's dependencies, Minecraft/Java versions, breaks/duplicates, manual downloads.", json!({"pack": p_pack(), "profile": p_profile()}), &["pack"]),
         tool(
+            "repair",
+            "Read every file of the game, its loader, Java and the mods again and replace the damaged ones. For crashes that no mod explains (corrupt jar, missing class or library, broken Java). Worlds, settings and your own files are not touched. Refused while the game is running.",
+            json!({"pack": p_pack(), "profile": p_profile()}),
+            &["pack"],
+        ),
+        tool(
             "doctor",
-            "Detect and automatically fix pack problems (missing deps, wrong-version mods, out of memory...), iterating until clean. smoke=true also launches the game to catch runtime crashes.",
-            json!({"pack": p_pack(), "profile": p_profile(), "smoke": {"type": "boolean"}, "apply": {"type": "boolean"}, "max_rounds": {"type": "integer"}, "timeout_secs": {"type": "integer"}}),
+            "Detect and automatically fix pack problems (missing deps, wrong-version mods, out of memory, core mods in the wrong order...), iterating until clean. If the last game crashed and the pack is still the same, its log is used as well. smoke=true also launches the game to catch runtime crashes.",
+            json!({
+                "pack": p_pack(), "profile": p_profile(), "smoke": {"type": "boolean"}, "apply": {"type": "boolean", "description": "false: only say what would be done"},
+                "max_rounds": {"type": "integer"}, "timeout_secs": {"type": "integer"},
+                "allow_missing": {"type": "boolean", "description": "with smoke: launch although files that only a person can download are missing"},
+            }),
             &["pack"],
         ),
         tool(
@@ -236,6 +255,7 @@ pub fn all_definitions() -> Vec<Value> {
                 "evidence": {"type": "integer", "description": "examples per relation (default 10)"},
                 "content": {"type": "boolean", "description": "also list its items, recipes, tags and configs"},
                 "find": {"type": "string", "description": "instead of a mod: an item, recipe, tag or config to look up — who adds it, makes it and uses it"},
+                "limit": {"type": "integer", "description": "with find: how many results (default 40)"},
             }),
             &[],
         ),
@@ -270,11 +290,17 @@ pub fn all_definitions() -> Vec<Value> {
                 "pack": p_pack(), "profile": p_profile(), "world": {"type": "string", "description": "join this world folder directly"},
                 "agent": {"type": "boolean"}, "username": {"type": "string"},
                 "extra_jvm_args": {"type": "array", "items": {"type": "string"}}, "extra_game_args": {"type": "array", "items": {"type": "string"}},
-                "wait": {"type": "boolean"}, "timeout_secs": {"type": "integer"},
+                "allow_missing": {"type": "boolean", "description": "start although files that only a person can download are missing (default false: the error manual_download lists them)"},
+                "wait": {"type": "boolean"}, "timeout_secs": {"type": "integer", "description": "with wait; by default longer the more mods there are"},
             }),
             &["pack"],
         ),
-        tool("stop", "Stop a running game (graceful, then kill).", sess(), &[]),
+        tool(
+            "stop",
+            "Stop a running game: it saves and closes itself, and is ended only if it does not. Also cancels a launch of the pack that has not come to the game itself yet.",
+            with_sess(json!({"grace_secs": {"type": "integer", "description": "end it when it has not saved and closed by then (default: it gets at least a minute, and up to 5 as long as it still works; 0 ends it at once, unsaved progress is lost)"}})),
+            &[],
+        ),
         tool("restart", "Restart a game with re-synced files, rejoining the current world.", sess(), &[]),
         tool("sessions", "All game sessions (including ones started by other mcpack processes).", json!({}), &[]),
         tool("session_status", "Status of a session, including the live in-game agent status.", sess(), &[]),
@@ -284,14 +310,18 @@ pub fn all_definitions() -> Vec<Value> {
             with_sess(json!({"since": {"type": "integer"}, "tail": {"type": "integer", "description": "default 100"}, "grep": {"type": "string"}})),
             &[],
         ),
-        tool("wait_ready", "Wait until the title screen (or in-world with world=true).", with_sess(json!({"world": {"type": "boolean"}, "timeout_secs": {"type": "integer"}})), &[]),
+        tool("wait_ready", "Wait until the title screen (or in-world with world=true).", with_sess(json!({"world": {"type": "boolean"}, "timeout_secs": {"type": "integer", "description": "by default longer the more mods there are"}})), &[]),
         tool(
             "smoke_test",
             "Launch → wait for title screen → optionally create/join a world and run commands → screenshot → stop. Returns pass/fail with a structured diagnosis on failure.",
             json!({
                 "pack": p_pack(), "profile": p_profile(), "timeout_secs": {"type": "integer"}, "keep_running": {"type": "boolean"},
-                "world": {"type": "object", "properties": {"name": {"type": "string"}, "create": {"type": "boolean"}, "flat": {"type": "boolean"}, "seed": {"type": "integer"}, "game_mode": {"type": "string"}}},
-                "commands": {"type": "array", "items": {"type": "string"}}, "screenshot": {"type": "boolean"},
+                "world": {
+                    "type": "object", "description": "also enter this world, made if it is not there; {} or only a name will do",
+                    "properties": {"name": {"type": "string"}, "create": {"type": "boolean"}, "flat": {"type": "boolean"}, "seed": {"type": "integer"}, "game_mode": {"type": "string", "enum": ["survival", "creative", "adventure", "spectator"]}},
+                },
+                "commands": {"type": "array", "items": {"type": "string"}, "description": "to run in the world; their output is returned"}, "screenshot": {"type": "boolean"},
+                "allow_missing": {"type": "boolean", "description": "test although files that only a person can download are missing"},
             }),
             &["pack"],
         ),
@@ -309,7 +339,7 @@ pub fn all_definitions() -> Vec<Value> {
         tool(
             "mod_versions",
             "List versions of a project (filtered by the pack's Minecraft/loader when `pack` is given).",
-            json!({"id": {"type": "string"}, "pack": p_pack(), "source": {"type": "string"}, "minecraft": {"type": "string"}, "loader": {"type": "string"}}),
+            json!({"id": {"type": "string"}, "pack": p_pack(), "source": {"type": "string", "enum": ["modrinth", "curseforge"]}, "minecraft": {"type": "string"}, "loader": {"type": "string"}}),
             &["id"],
         ),
         tool("game_command", "Run a command in the current singleplayer world; returns its output.", with_sess(json!({"command": {"type": "string"}})), &["command"]),
@@ -321,11 +351,11 @@ pub fn all_definitions() -> Vec<Value> {
             with_sess(json!({"name": {"type": "string"}, "create": {"type": "boolean"}, "flat": {"type": "boolean"}, "seed": {"type": "integer"}, "game_mode": {"type": "string"}, "timeout_secs": {"type": "integer"}})),
             &[],
         ),
-        tool("world_leave", "Save and leave the current world.", sess(), &[]),
+        tool("world_leave", "Save and leave the current world.", with_sess(json!({"timeout_secs": {"type": "integer", "description": "default 60"}})), &[]),
         tool(
             "agent_call",
             "Call any in-game agent method: ping, status, command, client_command, chat, reload_resources, reload_datapacks, screenshot, join_world, leave_world, exit (create worlds with world_enter). The agent works on every loader for Minecraft 1.14.4+ and on vanilla/Forge 1.7.10 – 1.12.2.",
-            with_sess(json!({"method": {"type": "string"}, "params": {"type": "object"}})),
+            with_sess(json!({"method": {"type": "string"}, "params": {"type": "object"}, "timeout_secs": {"type": "integer", "description": "default 60"}})),
             &["method"],
         ),
         tool(
@@ -369,13 +399,23 @@ fn req(a: &Value, k: &str) -> Result<String> {
     s(a, k).ok_or_else(|| Error::Invalid(format!("missing required argument `{k}`")))
 }
 fn b(a: &Value, k: &str) -> Option<bool> {
-    a.get(k).and_then(|v| v.as_bool())
+    a.get(k).and_then(|v| v.as_bool().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
 }
 fn u(a: &Value, k: &str) -> Option<u64> {
-    a.get(k).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+    let whole = |f: f64| (f >= 0.0 && f.fract() == 0.0).then_some(f as u64);
+    a.get(k).and_then(|v| v.as_u64().or_else(|| v.as_f64().and_then(whole)).or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
 }
+fn secs(a: &Value, k: &str) -> Option<Duration> {
+    u(a, k).map(Duration::from_secs)
+}
+/// The pack's folder, absolute.
 fn pack_arg(a: &Value) -> Result<PathBuf> {
-    s(a, "pack").or_else(|| s(a, "packId")).or_else(|| s(a, "dir")).map(PathBuf::from).ok_or_else(|| Error::Invalid("missing required argument `pack`".into()))
+    let p = s(a, "pack").or_else(|| s(a, "packId")).or_else(|| s(a, "dir"));
+    p.map(|p| Launcher::norm(Path::new(&p))).ok_or_else(|| Error::Invalid("missing required argument `pack`".into()))
+}
+/// A file to write, as the person who calls sees it.
+fn out_arg(out: &str) -> PathBuf {
+    std::path::absolute(out).unwrap_or_else(|_| PathBuf::from(out))
 }
 fn open_in_file_manager(dir: &Path) -> Result<()> {
     let program = if cfg!(windows) {
@@ -385,7 +425,7 @@ fn open_in_file_manager(dir: &Path) -> Result<()> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(program)
+    crate::process::background(program)
         .arg(dir)
         .spawn()
         .map(|_| ())
@@ -395,11 +435,35 @@ fn open_in_file_manager(dir: &Path) -> Result<()> {
 fn profile_arg(a: &Value) -> String {
     s(a, "profile").unwrap_or_else(|| DEFAULT_PROFILE.to_string())
 }
-fn strings(a: &Value, k: &str) -> Vec<String> {
-    a.get(k)
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
+/// A list of names; one alone (or several with commas) may come without the brackets.
+fn names(a: &Value, k: &str) -> Result<Vec<String>> {
+    let split = |s: &str| s.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    match a.get(k) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::String(s)) => Ok(split(s)),
+        Some(Value::Number(n)) => Ok(vec![n.to_string()]),
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|x| match x {
+                Value::String(s) => Ok(s.clone()),
+                Value::Number(n) => Ok(n.to_string()),
+                _ => Err(Error::Invalid(format!("`{k}` must be a list of names"))),
+            })
+            .collect(),
+        Some(_) => Err(Error::Invalid(format!("`{k}` must be a list of names"))),
+    }
+}
+fn kind_arg(a: &Value) -> Result<Option<ModKind>> {
+    s(a, "kind").map(|k| ModKind::parse(&k).ok_or_else(|| Error::Invalid(format!("unknown kind '{k}' (mod, resourcepack, shaderpack, datapack)")))).transpose()
+}
+/// Where to search: only the two sites can be searched.
+fn site_arg(a: &Value) -> Result<Source> {
+    match s(a, "source").as_deref() {
+        None => Ok(Source::Modrinth),
+        Some(x) => Source::parse(x)
+            .filter(|s| matches!(s, Source::Modrinth | Source::Curseforge))
+            .ok_or_else(|| Error::Invalid(format!("unknown source '{x}' (modrinth, curseforge)"))),
+    }
 }
 fn from<T: serde::de::DeserializeOwned>(a: &Value) -> Result<T> {
     serde_json::from_value(a.clone()).map_err(|e| Error::Invalid(format!("bad arguments: {e}")))
@@ -409,7 +473,7 @@ fn to<T: serde::Serialize>(v: T) -> Result<Value> {
 }
 
 fn session_arg(l: &Launcher, a: &Value) -> Result<String> {
-    let pack = s(a, "pack").or_else(|| s(a, "packId")).map(PathBuf::from);
+    let pack = s(a, "pack").or_else(|| s(a, "packId")).map(|p| Launcher::norm(Path::new(&p)));
     l.pick_session(s(a, "session").as_deref(), pack.as_deref(), s(a, "profile").as_deref())
 }
 
@@ -427,10 +491,7 @@ fn spec_from_args(a: &Value) -> Result<ModSpec> {
         None if s(a, "path").is_some() && s(a, "id").is_none() => Source::File,
         None => Source::Modrinth,
     };
-    let kind = match s(a, "kind") {
-        Some(k) => Some(ModKind::parse(&k).ok_or_else(|| Error::Invalid(format!("unknown kind '{k}'")))?),
-        None => None,
-    };
+    let kind = kind_arg(a)?;
     let channel = match s(a, "channel").as_deref() {
         Some("release") => Some(Channel::Release),
         Some("beta") => Some(Channel::Beta),
@@ -449,6 +510,7 @@ fn spec_from_args(a: &Value) -> Result<ModSpec> {
         path: s(a, "path"),
         sha1: s(a, "sha1"),
         filename: s(a, "filename"),
+        dir: s(a, "folder"),
         optional_deps: b(a, "optional_deps"),
         deps: None,
     };
@@ -460,10 +522,7 @@ fn spec_from_args(a: &Value) -> Result<ModSpec> {
 /// Call a tool by name. Records the call in the activity journal and emits activity events.
 pub async fn call(l: &Launcher, tool: &str, args: Value, cx: &CallContext) -> Result<Value> {
     let args = if args.is_null() { json!({}) } else { args };
-    let pack = s(&args, "pack").or_else(|| s(&args, "packId")).map(|p| {
-        let d = crate::pack::pack_dir(Path::new(&p));
-        std::path::absolute(&d).unwrap_or(d).display().to_string()
-    });
+    let pack = s(&args, "pack").or_else(|| s(&args, "packId")).map(|p| Launcher::norm(Path::new(&p)).display().to_string());
     let journal = !(cx.origin == "app" && QUIET.contains(&tool));
     let started = Instant::now();
     let mut entry = ActivityEntry {
@@ -479,12 +538,20 @@ pub async fn call(l: &Launcher, tool: &str, args: Value, cx: &CallContext) -> Re
         error: None,
         duration_ms: None,
         result: None,
+        pid: Some(std::process::id()),
+        pid_started: crate::process::start_time(std::process::id()),
     };
     if journal {
         let _ = registry::append_activity(&l.ctx.paths, &entry);
-        l.ctx.events.emit(Event::Activity { entry: entry.clone() });
+        l.ctx.events.emit(Event::Activity { entry: Box::new(entry.clone()) });
     }
-    let res = dispatch(l, tool, &args).await;
+    // The app knows its tools; a person or an agent can mistype a name, and would wonder why
+    // nothing came of it.
+    let known = if cx.origin == "app" { Ok(()) } else { check_names(tool, &args) };
+    let res = match known {
+        Ok(()) => dispatch(l, tool, &args).await,
+        Err(e) => Err(e),
+    };
     // Any successful call on a pack registers it — except the calls whose point is to unregister it.
     if let (Ok(_), Some(p), false) = (&res, &pack, matches!(tool, "pack_forget" | "pack_delete")) {
         if Path::new(p).join(crate::pack::PACK_FILE).exists() {
@@ -492,6 +559,7 @@ pub async fn call(l: &Launcher, tool: &str, args: Value, cx: &CallContext) -> Re
         }
     }
     if journal {
+        (entry.pid, entry.pid_started) = (None, None);
         entry.duration_ms = Some(started.elapsed().as_millis() as u64);
         match &res {
             Ok(v) => {
@@ -505,7 +573,7 @@ pub async fn call(l: &Launcher, tool: &str, args: Value, cx: &CallContext) -> Re
             }
         }
         let _ = registry::append_activity(&l.ctx.paths, &entry);
-        l.ctx.events.emit(Event::Activity { entry });
+        l.ctx.events.emit(Event::Activity { entry: Box::new(entry) });
     }
     // Agents get compact results unless they ask for everything (see `help topic=results`).
     if cx.origin == "mcp" && !b(&args, "detail").unwrap_or(false) {
@@ -517,6 +585,33 @@ pub async fn call(l: &Launcher, tool: &str, args: Value, cx: &CallContext) -> Re
 /// Hint for an error, for front ends that show one (the MCP server adds it to error results).
 pub fn error_hint(tool: &str, e: &Error) -> Option<String> {
     guide::hint(tool, e)
+}
+
+/// Refuse arguments that the tool does not have.
+fn check_names(tool: &str, args: &Value) -> Result<()> {
+    let Some(given) = args.as_object() else { return Err(Error::Invalid("the arguments must be a JSON object".into())) };
+    let defs = all_definitions();
+    let Some(def) = defs.iter().find(|d| d["name"] == tool) else { return Ok(()) };
+    let schema = &def["inputSchema"];
+    only_known(tool, given, schema, &["detail", "packId", "dir", "id", "slug"])?;
+    for (name, value) in given {
+        if let Some(inner) = value.as_object() {
+            only_known(&format!("`{name}` of {tool}"), inner, &schema["properties"][name], &[])?;
+        }
+    }
+    Ok(())
+}
+
+fn only_known(what: &str, given: &serde_json::Map<String, Value>, schema: &Value, also: &[&str]) -> Result<()> {
+    let Some(props) = schema["properties"].as_object() else { return Ok(()) };
+    let Some(wrong) = given.keys().find(|k| !props.contains_key(*k) && !also.contains(&k.as_str())) else { return Ok(()) };
+    let near = props.keys().filter(|p| util::similar(p, wrong)).map(|p| format!("`{p}`")).next();
+    let has = props.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+    Err(Error::Invalid(match near {
+        Some(n) => format!("{what} has no argument `{wrong}`; did you mean {n}?"),
+        None if has.is_empty() => format!("{what} takes no arguments (got `{wrong}`)"),
+        None => format!("{what} has no argument `{wrong}`; it has: {has}"),
+    }))
 }
 
 fn rand_tag() -> u64 {
@@ -549,7 +644,6 @@ fn truncate_result(v: &Value) -> Value {
 }
 
 async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
-    let secs = |k: &str, d: u64| Duration::from_secs(u(a, k).unwrap_or(d));
     match tool {
         "help" => guide::help(a, &all_definitions()),
         "overview" => overview(l).await,
@@ -592,17 +686,18 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
             to(info)
         }
         "pack_forget" => {
-            let d = pack_arg(a)?;
-            let d = std::path::absolute(&d).unwrap_or(d);
-            Ok(json!({"removed": registry::forget_pack(&l.ctx.paths, &d.display().to_string())}))
+            Ok(json!({"removed": registry::forget_pack(&l.ctx.paths, &pack_arg(a)?)?}))
         }
         "open_folder" => {
             let d = pack_arg(a)?;
-            let d = std::path::absolute(crate::pack::pack_dir(&d)).unwrap_or(d);
             let target = match s(a, "what").as_deref() {
-                None | Some("instance") => crate::paths::instance_dir(&d, &profile_arg(a)),
+                None | Some("instance") => {
+                    Pack::load(&d)?.effective(&profile_arg(a))?;
+                    crate::paths::instance_dir(&d, &profile_arg(a))
+                }
                 Some("pack") => d.clone(),
-                Some(other) => return Err(Error::Invalid(format!("what must be instance or pack, not '{other}'"))),
+                Some("manual") => d.join(crate::pack::MANUAL_DIR),
+                Some(other) => return Err(Error::Invalid(format!("what must be instance, pack or manual, not '{other}'"))),
             };
             if !d.join(crate::pack::PACK_FILE).exists() {
                 return Err(Error::NotFound(format!("no pack at {}", d.display())));
@@ -614,9 +709,9 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
         }
         "pack_delete" => {
             let d = pack_arg(a)?;
-            let d = std::path::absolute(&d).unwrap_or(d);
             let key = d.display().to_string();
-            if l.sessions().iter().any(|s| s.running && s.pack_dir == key) {
+            let _g = l.lock_pack(&d).await?;
+            if l.sessions().iter().any(|s| s.running && util::same_path(Path::new(&s.pack_dir), &d)) {
                 return Err(Error::Invalid("the game is running for this pack; stop it first".into()));
             }
             let files = b(a, "files").unwrap_or(false);
@@ -636,13 +731,13 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
                     return Err(Error::NotFound(format!("no pack in {}", d.display())));
                 }
             }
-            for w in l.watches().into_iter().filter(|w| w.pack_dir == key) {
+            for w in l.watches().into_iter().filter(|w| util::same_path(Path::new(&w.pack_dir), &d)) {
                 let _ = l.watch_stop(&w.id);
             }
             if files {
                 std::fs::remove_dir_all(&d).map_err(|e| Error::io(&d, e))?;
             }
-            let removed = registry::forget_pack(&l.ctx.paths, &key);
+            let removed = registry::forget_pack(&l.ctx.paths, &d)?;
             Ok(json!({"removed": removed, "files_deleted": files, "dir": key}))
         }
         "pack_show" => to(l.pack_show(&pack_arg(a)?)?),
@@ -658,12 +753,14 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
             let spec = spec_from_args(a)?;
             let resolve = b(a, "resolve").unwrap_or(true);
             let profile = s(a, "profile");
-            let mut out = to(l.pack_add(&dir, profile.as_deref(), spec, resolve).await?)?;
-            if resolve && b(a, "check").unwrap_or(true) {
+            let is_mod = spec.kind.unwrap_or_default() == ModKind::Mod;
+            let edit = l.pack_add(&dir, profile.as_deref(), spec.clone(), resolve).await?;
+            let files = l.files_of(&dir, &spec)?;
+            let mut out = to(edit)?;
+            if resolve && is_mod && b(a, "check").unwrap_or(true) {
                 // Catch dependencies declared in jars but missing from the source's metadata.
-                let doc = l
-                    .doctor(&dir, DoctorOptions { profile: profile.clone(), smoke: false, apply: Some(true), max_rounds: Some(3), timeout_secs: None })
-                    .await?;
+                let opts = DoctorOptions { profile: profile.clone(), max_rounds: Some(3), only_needs_of: Some(files), ..Default::default() };
+                let doc = l.doctor(&dir, opts).await?;
                 if let Some(o) = out.as_object_mut() {
                     o.insert("doctor".into(), to(&doc)?);
                     o.insert("pack".into(), to(l.pack_show(&dir)?)?);
@@ -678,39 +775,21 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
         "resolve" => {
             let policy = match a.get("update") {
                 Some(Value::Bool(true)) => UpdatePolicy { all: true, only: vec![] },
-                Some(Value::Array(_)) => UpdatePolicy { all: false, only: strings(a, "update") },
-                Some(Value::String(s)) => UpdatePolicy { all: false, only: vec![s.clone()] },
+                Some(Value::Array(_) | Value::String(_)) => UpdatePolicy { all: false, only: names(a, "update")? },
                 _ => UpdatePolicy::default(),
             };
             to(l.resolve(&pack_arg(a)?, policy).await?)
         }
         "update" => {
             let dir = pack_arg(a)?;
-            let mut ids = strings(a, "ids");
-            if let Some(one) = s(a, "id").or_else(|| s(a, "slug")) {
-                ids.push(one);
-            }
-            // Unpin explicit versions of the named entries.
-            let pack = Pack::load(&dir)?;
-            let mut ed = crate::pack::edit::PackEditor::open(&dir)?;
-            let mut changed = false;
-            for spec in &pack.file.mods {
-                if spec.version.is_some() && (ids.is_empty() || ids.iter().any(|i| spec.matches(i))) && matches!(spec.source, Source::Modrinth | Source::Curseforge) {
-                    let mut s2 = spec.clone();
-                    s2.version = None;
-                    ed.add_mod(None, &s2)?;
-                    changed = true;
-                }
-            }
-            if changed {
-                ed.save()?;
-            }
-            let policy = if ids.is_empty() { UpdatePolicy { all: true, only: vec![] } } else { UpdatePolicy { all: false, only: ids } };
-            to(l.resolve(&dir, policy).await?)
+            let mut ids = names(a, "ids")?;
+            ids.extend(s(a, "id").or_else(|| s(a, "slug")));
+            to(l.update(&dir, ids).await?)
         }
         "check_updates" => to(l.check_updates(&pack_arg(a)?).await?),
         "sync" => to(l.sync(&pack_arg(a)?, &profile_arg(a), b(a, "agent"), b(a, "dry_run").unwrap_or(false)).await?),
         "check" => to(l.check(&pack_arg(a)?, &profile_arg(a)).await?),
+        "repair" => to(l.repair(&pack_arg(a)?, &profile_arg(a)).await?),
         "doctor" => {
             let opts: DoctorOptions = from(a)?;
             to(l.doctor(&pack_arg(a)?, opts).await?)
@@ -722,7 +801,7 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
             let r = l.launch(&dir, opts).await?;
             let mut v = to(&r)?;
             if b(a, "wait").unwrap_or(false) {
-                let ready = l.wait_ready(&r.session.id, secs("timeout_secs", 300), s(a, "world").is_some()).await?;
+                let ready = l.wait_ready(&r.session.id, secs(a, "timeout_secs"), s(a, "world").is_some()).await?;
                 if let Some(o) = v.as_object_mut() {
                     o.insert("ready".into(), to(ready)?);
                     o.insert("session".into(), to(l.session_status(&r.session.id)?)?);
@@ -730,7 +809,17 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
             }
             Ok(v)
         }
-        "stop" => to(l.stop(&session_arg(l, a)?, secs("grace_secs", 20)).await?),
+        "stop" => match session_arg(l, a) {
+            Ok(id) => to(l.stop(&id, secs(a, "grace_secs")).await?),
+            // Still on its way: it downloads, or waits for other work on the pack.
+            Err(e) => {
+                let pack = s(a, "pack").or_else(|| s(a, "packId")).map(PathBuf::from);
+                match s(a, "session").is_none() && l.cancel_launch(pack.as_deref(), s(a, "profile").as_deref()) {
+                    true => Ok(json!({"cancelled": true})),
+                    false => Err(e),
+                }
+            }
+        },
         "restart" => to(l.restart(&session_arg(l, a)?).await?),
         "sessions" => to(l.sessions()),
         "session_status" | "agent_status" => {
@@ -751,7 +840,7 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
             let id = session_arg(l, a)?;
             to(l.logs(&id, u(a, "since"), Some(u(a, "tail").unwrap_or(100) as usize), s(a, "grep").as_deref())?)
         }
-        "wait_ready" => to(l.wait_ready(&session_arg(l, a)?, secs("timeout_secs", 300), b(a, "world").unwrap_or(false)).await?),
+        "wait_ready" => to(l.wait_ready(&session_arg(l, a)?, secs(a, "timeout_secs"), b(a, "world").unwrap_or(false)).await?),
         "smoke_test" => {
             let opts: SmokeOptions = from(a)?;
             to(l.smoke_test(&pack_arg(a)?, opts).await?)
@@ -768,8 +857,9 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
                 _ if out.ends_with(".csv") => export::csv(&g),
                 _ => return Err(Error::Invalid("out must end in .json, .dot, .graphml, .csv or .trace.json".into())),
             };
-            util::write_atomic(Path::new(&out), text.as_bytes())?;
-            Ok(json!({"path": out, "bytes": text.len(), "summary": g.summary}))
+            let out = out_arg(&out);
+            util::write_atomic(&out, text.as_bytes())?;
+            Ok(json!({"path": out.display().to_string(), "bytes": text.len(), "summary": g.summary}))
         }
         "mod_usage" => {
             let g = graph_arg(l, a).await?;
@@ -803,8 +893,9 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
                 _ if out.ends_with(".folded") => crate::runtime::folded(&l.recording(&dir, &profile, &rep.file)?),
                 _ => return Err(Error::Invalid("out must end in .json, .txt, .trace.json or .folded".into())),
             };
-            util::write_atomic(Path::new(&out), text.as_bytes())?;
-            Ok(json!({"path": out, "bytes": text.len()}))
+            let out = out_arg(&out);
+            util::write_atomic(&out, text.as_bytes())?;
+            Ok(json!({"path": out.display().to_string(), "bytes": text.len()}))
         }
         "runtime_sample" => {
             let secs = u(a, "seconds").unwrap_or(10).clamp(1, 120);
@@ -813,10 +904,8 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
         "memory_check" => to(l.memory_check(&session_arg(l, a)?, u(a, "seconds").map(|s| Duration::from_secs(s.clamp(1, 3600)))).await?),
         "diagnose" => to(l.diagnose(&pack_arg(a)?, &profile_arg(a), s(a, "session").as_deref())?),
         "search_mods" => {
-            let mut f = SearchFilters { minecraft: s(a, "minecraft"), loader: None, kind: None, limit: u(a, "limit").unwrap_or(10) as u32 };
-            if let Some(k) = s(a, "kind") {
-                f.kind = ModKind::parse(&k);
-            }
+            let limit = u(a, "limit").unwrap_or(10).clamp(1, 100) as u32;
+            let mut f = SearchFilters { minecraft: s(a, "minecraft"), loader: None, kind: kind_arg(a)?, limit };
             if let Some(lo) = s(a, "loader") {
                 f.loader = Some(LoaderKind::parse(&lo)?);
             }
@@ -827,8 +916,8 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
                     f.loader = Some(pack.file.pack.loader.kind);
                 }
             }
-            let source = Source::parse(&s(a, "source").unwrap_or_else(|| "modrinth".into())).unwrap_or(Source::Modrinth);
-            let hits = l.search(source, &req(a, "query")?, f).await?;
+            // No query: what is popular.
+            let hits = l.search(site_arg(a)?, &s(a, "query").unwrap_or_default(), f).await?;
             Ok(Value::Array(
                 hits.into_iter()
                     .map(|h| {
@@ -845,15 +934,14 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
         }
         "mod_versions" => {
             let (mut mc, mut loader) = (s(a, "minecraft"), s(a, "loader").map(|x| LoaderKind::parse(&x)).transpose()?);
-            if let Some(p) = s(a, "pack") {
+            if let Some(p) = s(a, "pack").or_else(|| s(a, "packId")) {
                 let pack = Pack::load(&p)?;
                 mc.get_or_insert(pack.file.pack.minecraft.clone());
                 if loader.is_none() && pack.file.pack.loader.kind != LoaderKind::Vanilla {
                     loader = Some(pack.file.pack.loader.kind);
                 }
             }
-            let source = Source::parse(&s(a, "source").unwrap_or_else(|| "modrinth".into())).unwrap_or(Source::Modrinth);
-            to(l.mod_versions(source, &req(a, "id")?, mc.as_deref(), loader).await?)
+            to(l.mod_versions(site_arg(a)?, &req(a, "id")?, mc.as_deref(), loader).await?)
         }
         "game_command" => l.game_command(&session_arg(l, a)?, &req(a, "command")?).await,
         "screenshot" => Ok(json!({"path": l.screenshot(&session_arg(l, a)?).await?})),
@@ -868,9 +956,9 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
         "world_enter" => {
             let id = session_arg(l, a)?;
             let opts: WorldOptions = from(a)?;
-            l.world_enter(&id, opts, secs("timeout_secs", 180)).await
+            l.world_enter(&id, opts, secs(a, "timeout_secs").unwrap_or(WORLD_PATIENCE)).await
         }
-        "world_leave" => l.world_leave(&session_arg(l, a)?, secs("timeout_secs", 60)).await,
+        "world_leave" => l.world_leave(&session_arg(l, a)?, secs(a, "timeout_secs").unwrap_or(Duration::from_secs(60))).await,
         "agent_call" => {
             let id = session_arg(l, a)?;
             let params = a.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -885,9 +973,9 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
                     seed: p("seed").and_then(|v| v.as_i64()),
                     game_mode: p("game_mode").and_then(|v| v.as_str().map(str::to_string)),
                 };
-                return l.world_enter(&id, opts, secs("timeout_secs", 180)).await;
+                return l.world_enter(&id, opts, secs(a, "timeout_secs").unwrap_or(WORLD_PATIENCE)).await;
             }
-            l.agent_call(&id, &method, params, secs("timeout_secs", 60)).await
+            l.agent_call(&id, &method, params, secs(a, "timeout_secs").unwrap_or(Duration::from_secs(60))).await
         }
         "watch_start" => to(l.watch_start(&pack_arg(a)?, &profile_arg(a), s(a, "session")).await?),
         "watch_stop" => {
@@ -895,11 +983,10 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
                 Some(w) => w,
                 None => {
                     let dir = pack_arg(a)?;
-                    let dir = std::path::absolute(&dir).unwrap_or(dir).display().to_string();
                     let prof = profile_arg(a);
                     l.watches()
                         .into_iter()
-                        .find(|w| w.pack_dir == dir && w.profile == prof)
+                        .find(|w| util::same_path(Path::new(&w.pack_dir), &dir) && w.profile == prof)
                         .map(|w| w.id)
                         .ok_or_else(|| Error::NotFound("no watch for this pack/profile".into()))?
                 }
@@ -920,7 +1007,7 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
                 Some(d) => PathBuf::from(d),
                 None => {
                     let stem = file.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
-                    l.home().join("packs").join(util::safe_component(&stem))
+                    crate::import::free_dir(&l.home().join("packs").join(util::safe_component(&stem)))
                 }
             };
             let r = l.import_pack(&file, &dir, b(a, "resolve").unwrap_or(true)).await?;
@@ -929,7 +1016,7 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
         }
         "export_mrpack" => to(l.export_mrpack(&pack_arg(a)?, &profile_arg(a), s(a, "out").as_deref().map(Path::new)).await?),
         "import_mrpack" => {
-            let r = l.import_mrpack(Path::new(&req(a, "file")?), Path::new(&req(a, "dir")?), b(a, "resolve").unwrap_or(true)).await?;
+            let r = l.import_pack(Path::new(&req(a, "file")?), Path::new(&req(a, "dir")?), b(a, "resolve").unwrap_or(true)).await?;
             registry::remember_pack(&l.ctx.paths, Path::new(&r.pack_dir));
             to(r)
         }
@@ -947,6 +1034,14 @@ async fn graph_arg(l: &Launcher, a: &Value) -> Result<std::sync::Arc<crate::grap
     }
 }
 
+/// A pack of the list that cannot be read: its folder is gone, or `pack.toml` has a mistake in it.
+fn broken_pack(dir: &str, e: &Error) -> (String, String) {
+    let path = Path::new(dir);
+    let name = path.file_name().map_or_else(|| dir.to_string(), |n| n.to_string_lossy().into_owned());
+    let why = if path.join(crate::pack::PACK_FILE).exists() { e.to_string() } else { "the folder of this pack is gone or not reachable".into() };
+    (name, why)
+}
+
 /// Everything an agent needs to get its bearings, with suggested next calls.
 async fn overview(l: &Launcher) -> Result<Value> {
     let sessions: Vec<_> = l.sessions().into_iter().filter(|s| s.running).collect();
@@ -955,8 +1050,15 @@ async fn overview(l: &Launcher) -> Result<Value> {
 
     let mut packs = Vec::new();
     for dir in registry::known_packs(&l.ctx.paths) {
-        let Ok(info) = l.pack_show(Path::new(&dir)) else { continue };
-        let running: Vec<&str> = sessions.iter().filter(|s| s.pack_dir == info.dir).map(|s| s.id.as_str()).collect();
+        let info = match l.pack_show(Path::new(&dir)) {
+            Ok(i) => i,
+            Err(e) => {
+                let (name, error) = broken_pack(&dir, &e);
+                packs.push(json!({"name": name, "dir": dir, "error": error}));
+                continue;
+            }
+        };
+        let running: Vec<&str> = sessions.iter().filter(|s| same(&s.pack_dir, &info.dir)).map(|s| s.id.as_str()).collect();
         if info.lock_stale {
             next.push(format!("resolve pack={} (pack.toml changed since the last resolve)", info.dir));
         }
@@ -969,7 +1071,7 @@ async fn overview(l: &Launcher) -> Result<Value> {
             "content": info.content.iter().filter(|c| c.top_level).count(),
             "lock": if info.lock_stale { "stale" } else { "synced" },
             "running": running,
-            "watch": watches.iter().any(|w| w.pack_dir == info.dir),
+            "watch": watches.iter().any(|w| same(&w.pack_dir, &info.dir)),
         }));
     }
 
@@ -992,11 +1094,15 @@ async fn overview(l: &Launcher) -> Result<Value> {
         }));
     }
 
+    for (dir, profile) in l.launches_in_progress() {
+        games.push(json!({"pack": dir, "profile": profile, "launching": true}));
+    }
+
     let mut watch_list = Vec::new();
     for w in &watches {
         let last = l.watch_events(&w.id, None).ok().and_then(|e| e.into_iter().last());
         if let Some(e) = last.as_ref().filter(|e| e.action == "restart_needed") {
-            if let Some(s) = sessions.iter().find(|s| s.pack_dir == w.pack_dir && s.profile == w.profile && s.started_ms <= e.at_ms) {
+            if let Some(s) = sessions.iter().find(|s| same(&s.pack_dir, &w.pack_dir) && s.profile == w.profile && s.started_ms <= e.at_ms) {
                 next.push(format!("restart session={} to apply: {}", s.id, e.restart_reasons.first().cloned().unwrap_or_default()));
             }
         }
@@ -1033,8 +1139,19 @@ fn pack_list(l: &Launcher) -> Result<Value> {
     let sessions = l.sessions();
     let mut out = Vec::new();
     for dir in registry::known_packs(&l.ctx.paths) {
-        let Ok(info) = l.pack_show(Path::new(&dir)) else { continue };
-        let running = sessions.iter().filter(|s| s.running && s.pack_dir == info.dir).map(|s| s.id.clone()).collect::<Vec<_>>();
+        let info = match l.pack_show(Path::new(&dir)) {
+            Ok(i) => i,
+            Err(e) => {
+                let (name, error) = broken_pack(&dir, &e);
+                out.push(json!({
+                    "id": dir, "path": dir, "name": name, "error": error,
+                    "minecraft": "", "loader": "vanilla", "loaderVersion": "", "profiles": [DEFAULT_PROFILE], "lock": "stale",
+                    "watch": false, "running": [], "hotswap": false, "restartPolicy": "ask", "configReload": "restart",
+                }));
+                continue;
+            }
+        };
+        let running = sessions.iter().filter(|s| s.running && same(&s.pack_dir, &info.dir)).map(|s| s.id.clone()).collect::<Vec<_>>();
         out.push(json!({
             "id": info.dir,
             "path": info.dir,
@@ -1044,8 +1161,7 @@ fn pack_list(l: &Launcher) -> Result<Value> {
             "loaderVersion": info.loader_version.clone().unwrap_or(info.loader_version_spec.clone()),
             "profiles": info.profiles,
             "lock": if info.lock_stale { "stale" } else { "synced" },
-            "pendingChanges": 0,
-            "watch": watches.iter().any(|w| w.pack_dir == info.dir),
+            "watch": watches.iter().any(|w| same(&w.pack_dir, &info.dir)),
             "running": running,
             "hotswap": info.pack.pointer("/dev/hotswap").and_then(|v| v.as_bool()).unwrap_or(false),
             "restartPolicy": info.pack.pointer("/dev/restart").and_then(|v| v.as_str()).unwrap_or("ask"),
@@ -1086,6 +1202,85 @@ mod tests {
         assert_eq!(r["files_deleted"], true);
         assert!(!managed.exists());
         assert!(pack_list(&l).unwrap().as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn content_is_removed_where_it_is_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let l = Launcher::with_home(home.path()).unwrap();
+        let cx = CallContext::new("test");
+        let dir = call(&l, "pack_init", json!({"name": "p", "minecraft": "1.21.1"}), &cx).await.unwrap()["dir"].as_str().unwrap().to_string();
+        let file = Path::new(&dir).join(crate::pack::PACK_FILE);
+        let base = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{base}\n[[mods]]\nid = \"lithium\"\n\n[[profiles.dev.mods]]\nid = \"spark\"\n\n[profiles.other]\n")).unwrap();
+        let entry = |id: &str, name: &str, deps: &str| format!("[[entry]]\nkey = \"modrinth:{id}\"\nsource = \"modrinth\"\nkind = \"mod\"\nproject_id = \"{id}\"\nname = \"{name}\"\nfilename = \"{id}.jar\"\ndeps = [{deps}]\n");
+        let lock = format!("lock_version = 2\ninputs = \"\"\nminecraft = \"1.21.1\"\nloader = \"fabric\"\nloader_version = \"\"\n{}{}", entry("lithium", "Lithium", "\"modrinth:api\""), entry("api", "The API", ""));
+        std::fs::write(Path::new(&dir).join(crate::pack::lock::LOCK_FILE), lock).unwrap();
+        let remove = |args: Value| {
+            let (l, cx, mut args) = (&l, &cx, args);
+            args["pack"] = json!(dir);
+            args["resolve"] = json!(false);
+            async move { call(l, "pack_remove", args, cx).await }
+        };
+
+        // A dependency is not listed anywhere; whoever needs it is named.
+        let err = remove(json!({"id": "api"})).await.unwrap_err();
+        assert!(err.code() == "invalid" && err.to_string().contains("because Lithium needs it"), "{err}");
+        assert_eq!(remove(json!({"id": "nothing"})).await.unwrap_err().code(), "not_found");
+        // Only what the profile itself lists.
+        assert_eq!(remove(json!({"id": "lithium", "profile": "dev"})).await.unwrap_err().code(), "not_found");
+
+        assert_eq!(remove(json!({"id": "spark"})).await.unwrap()["removed"], 1);
+        let left = std::fs::read_to_string(&file).unwrap();
+        assert!(!left.contains("spark") && left.contains("lithium"), "{left}");
+        assert_eq!(remove(json!({"id": "lithium"})).await.unwrap()["removed"], 1);
+    }
+
+    /// The app names content by the key of its lock entry.
+    #[tokio::test]
+    async fn content_is_removed_by_its_key() {
+        let home = tempfile::tempdir().unwrap();
+        let l = Launcher::with_home(home.path()).unwrap();
+        let cx = CallContext::new("test");
+        let dir = call(&l, "pack_init", json!({"name": "p", "minecraft": "1.21.1"}), &cx).await.unwrap()["dir"].as_str().unwrap().to_string();
+        let dir = Path::new(&dir);
+        let mods = [
+            "source = \"url\"\nurl = \"https://example.com/get/Some%20Mod.jar\"",
+            "source = \"url\"\nurl = \"https://example.com/download?id=5\"",
+            "source = \"file\"\npath = \"../dev/build/libs/mine.jar\"",
+            "id = \"two\"\nversion = \"1.0\"",
+            "id = \"two\"\nversion = \"2.0\"",
+        ];
+        let file = dir.join(crate::pack::PACK_FILE);
+        let base = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{base}\n{}", mods.map(|m| format!("[[mods]]\n{m}\n")).join("\n"))).unwrap();
+        let asked: Vec<String> = Pack::load(dir).unwrap().file.mods.iter().map(|m| m.resolution_fingerprint()).collect();
+        let entry = |key: &str, id: &str, filename: &str, more: &str, asked: &str| {
+            let source = key.split(':').next().unwrap();
+            format!("[[entry]]\nkey = \"{key}\"\nsource = \"{source}\"\nkind = \"mod\"\nproject_id = \"{id}\"\nname = \"{filename}\"\nfilename = \"{filename}\"\n{more}\nrequested_by = [\"{asked}\"]\n")
+        };
+        let entries = [
+            entry("url:Some Mod.jar", "Some Mod.jar", "Some Mod.jar", "url = \"https://example.com/get/Some%20Mod.jar\"", &asked[0]),
+            entry("url:download.jar", "download.jar", "download.jar", "url = \"https://example.com/download?id=5\"", &asked[1]),
+            entry("file:../dev/build/libs/mine.jar", "../dev/build/libs/mine.jar", "mine.jar", "path = \"../dev/build/libs/mine.jar\"", &asked[2]),
+            entry("modrinth:AAbb", "AAbb", "two-1.jar", "slug = \"two\"\nversion_id = \"v1\"", &asked[3]),
+            entry("modrinth:AAbb#v2", "AAbb", "two-2.jar", "slug = \"two\"\nversion_id = \"v2\"", &asked[4]),
+        ];
+        let lock = format!("lock_version = 2\ninputs = \"\"\nminecraft = \"1.21.1\"\nloader = \"fabric\"\nloader_version = \"\"\n{}", entries.join(""));
+        std::fs::write(dir.join(crate::pack::lock::LOCK_FILE), lock).unwrap();
+        let remove = async |id: &str| call(&l, "pack_remove", json!({"pack": dir, "id": id, "resolve": false}), &cx).await.map(|r| r["removed"].clone());
+        let text = || std::fs::read_to_string(&file).unwrap();
+
+        // Of two versions of a project only the one that is meant.
+        assert_eq!(remove("modrinth:AAbb#v2").await.unwrap(), 1);
+        assert!(text().contains("\"1.0\"") && !text().contains("\"2.0\""), "{}", text());
+        // By the project's name all of it.
+        assert_eq!(remove("two").await.unwrap(), 1);
+        assert_eq!(remove("url:download.jar").await.unwrap(), 1);
+        assert!(text().contains("Some%20Mod") && !text().contains("id=5"), "{}", text());
+        assert_eq!(remove("Some Mod.jar").await.unwrap(), 1);
+        assert_eq!(remove("file:../dev/build/libs/mine.jar").await.unwrap(), 1);
+        assert!(Pack::load(dir).unwrap().file.mods.is_empty(), "{}", text());
     }
 
     /// Every advertised tool is in exactly one help group, every group entry is a real tool, and
@@ -1141,6 +1336,45 @@ mod tests {
         assert!(error_hint("stop", &e).unwrap().contains("overview"), "{e}");
         let e = Error::Invalid("x".into());
         assert_eq!(error_hint("pack_set", &e).unwrap(), "help tool=pack_set shows the arguments");
+    }
+
+    #[test]
+    fn arguments_a_tool_does_not_have() {
+        let wrong = |tool: &str, args: Value| check_names(tool, &args).unwrap_err().to_string();
+        assert!(wrong("launch", json!({"pack": "p", "profil": "x"})).contains("did you mean `profile`?"));
+        assert!(wrong("pack_list", json!({"pak": 1})).contains("takes no arguments"));
+        assert!(wrong("smoke_test", json!({"pack": "p", "world": {"mode": "survival"}})).contains("`world` of smoke_test has no argument `mode`"));
+        assert!(wrong("launch", json!(["p"])).contains("must be a JSON object"));
+        for (tool, good) in [
+            ("smoke_test", json!({"pack": "p", "world": {"game_mode": "survival"}, "commands": ["say hi"]})),
+            ("launch", json!({"packId": "p", "detail": true})),
+            // Free parameters stay free.
+            ("agent_call", json!({"method": "status", "params": {"anything": 1}})),
+            ("pack_set", json!({"pack": "p", "path": "options", "value": {"fov": 1}})),
+        ] {
+            check_names(tool, &good).unwrap();
+        }
+        let opts: SmokeOptions = from(&json!({"pack": "p", "world": "my world", "commands": "say hi"})).unwrap();
+        assert_eq!((opts.world.unwrap().name.as_deref(), opts.commands), (Some("my world"), vec!["say hi".to_string()]));
+        assert!(from::<SmokeOptions>(&json!({"world": true})).unwrap().world.is_some());
+        assert!(from::<SmokeOptions>(&json!({"world": null})).unwrap().world.is_none());
+        assert_eq!(names(&json!({"ids": "sodium, lithium"}), "ids").unwrap(), ["sodium", "lithium"]);
+        assert_eq!(names(&json!({"ids": ["sodium", 238222]}), "ids").unwrap(), ["sodium", "238222"]);
+    }
+
+    /// A pack that cannot be read is still in the list, with the reason.
+    #[tokio::test]
+    async fn broken_packs_stay_visible() {
+        let home = tempfile::tempdir().unwrap();
+        let l = Launcher::with_home(home.path()).unwrap();
+        let cx = CallContext::new("test");
+        let dir = PathBuf::from(call(&l, "pack_init", json!({"name": "b", "minecraft": "1.21.1"}), &cx).await.unwrap()["dir"].as_str().unwrap());
+        std::fs::write(dir.join(crate::pack::PACK_FILE), "[pack]\nname = ").unwrap();
+        let list = pack_list(&l).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        assert!(list[0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{list}");
+        let e = call(&l, "check", json!({"pack": dir.display().to_string()}), &cx).await.unwrap_err();
+        assert!(e.to_string().contains("pack.toml") || e.code() == "toml", "{} {e}", e.code());
     }
 
     /// What the watcher relies on: why a restart is needed, holding mod jars back while a game

@@ -1,7 +1,9 @@
-import { Package } from "lucide-react";
+import { CircleAlert, Package } from "lucide-react";
 import { useEffect } from "react";
+import { backend } from "./api";
 import { AddContentDialog, CommandPalette, ExportPackDialog, NewPackDialog } from "./components/Dialogs";
 import { DeletePackDialog, VersionDialog } from "./components/ContentDialogs";
+import { ImportedDialog, MissingFilesDialog } from "./components/LaunchDialogs";
 import { Sidebar, StatusBar, Titlebar, Toasts } from "./components/Shell";
 import { Button, Empty } from "./components/ui";
 import { importPack, launch, type PackTab, usePack, useStore } from "./store";
@@ -40,7 +42,7 @@ function useShortcuts() {
         s.setView("settings");
       } else if (e.key === "Enter" && pack) {
         e.preventDefault();
-        launch(pack);
+        void launch(pack);
       } else if (e.key >= "1" && e.key <= "6" && pack) {
         e.preventDefault();
         s.setTab(TABS[Number(e.key) - 1]);
@@ -51,8 +53,30 @@ function useShortcuts() {
   }, []);
 }
 
+/** The window is there, the launcher is not. */
+function StartError({ error }: { error: string }) {
+  const { start, run } = useStore.getState();
+  return (
+    <Empty
+      icon={<CircleAlert size={28} strokeWidth={1.5} />}
+      title="mcpack could not start"
+      action={
+        <div className="row">
+          <Button variant="primary" onClick={() => void start()}>
+            Try again
+          </Button>
+          <Button onClick={() => void run(backend.openHome())}>Open its folder</Button>
+        </div>
+      }
+    >
+      <span className="selectable">{error}</span>
+    </Empty>
+  );
+}
+
 export function App() {
   const ready = useStore((s) => s.ready);
+  const startError = useStore((s) => s.startError);
   const view = useStore((s) => s.view);
   const open = useStore((s) => s.open);
   const pack = usePack();
@@ -64,7 +88,9 @@ export function App() {
       <Titlebar />
       <Sidebar />
       <main className="main">
-        {!ready ? null : view === "activity" ? (
+        {!ready ? null : startError ? (
+          <StartError error={startError} />
+        ) : view === "activity" ? (
           <ActivityPage />
         ) : view === "inspect" ? (
           <InspectPage />
@@ -96,6 +122,8 @@ export function App() {
       <ExportPackDialog />
       <VersionDialog />
       <DeletePackDialog />
+      <MissingFilesDialog />
+      <ImportedDialog />
       <Toasts />
     </div>
   );

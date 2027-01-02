@@ -5,11 +5,12 @@ import { CircleAlert, CircleCheck, Flame, LoaderCircle, RefreshCw, RotateCw } fr
 import { useState } from "react";
 import { backend, type ConfigReload, type InstanceState, type Pack, type RestartPolicy, type WatchEvent } from "../api";
 import { Badge, Button, fmt, Segmented, Switch, useNow } from "../components/ui";
-import { describeWatch, pendingRestart, profileOf, restartGame, useStore } from "../store";
+import { describeWatch, pendingRestart, restartGame, useProfile, useStore } from "../store";
 
 export function HotReloadPanel({ pack, instance }: { pack: Pack; instance?: InstanceState }) {
   const events = useStore((s) => s.watchEvents[pack.id]);
   const { run } = useStore.getState();
+  const profile = useProfile(pack);
   const now = useNow(15_000);
   const [open, setOpen] = useState<string | null>(null);
   const running = instance?.status === "running";
@@ -28,7 +29,7 @@ export function HotReloadPanel({ pack, instance }: { pack: Pack; instance?: Inst
           </div>
           <div className="desc">Watches the pack folder and local mod files, and applies changes to the running game.</div>
         </div>
-        <Switch checked={pack.watch} label="Hot reload" onChange={(on) => void run(backend.setWatch(pack.id, on, profileOf(pack)))} />
+        <Switch checked={pack.watch} label="Hot reload" onChange={(on) => void run(backend.setWatch(pack.id, on, profile))} />
       </div>
 
       <div className="setting-row">

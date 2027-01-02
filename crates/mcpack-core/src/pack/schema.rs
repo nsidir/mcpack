@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub use crate::meta::loader::LoaderKind;
+use crate::util;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PackFile {
@@ -24,6 +25,20 @@ pub struct PackFile {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default, skip_serializing_if = "DevSettings::is_default")]
     pub dev: DevSettings,
+}
+
+impl PackFile {
+    /// Every memory size that is set: where (`profiles.test.jvm.memory`) and what.
+    pub(crate) fn each_jvm(&self, mut f: impl FnMut(String, &str)) {
+        let all = std::iter::once((String::new(), &self.jvm)).chain(self.profiles.iter().map(|(n, p)| (format!("profiles.{n}."), &p.jvm)));
+        for (at, jvm) in all {
+            for (name, text) in [("memory", &jvm.memory), ("min_memory", &jvm.min_memory)] {
+                if let Some(text) = text {
+                    f(format!("{at}jvm.{name}"), text);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -203,16 +218,21 @@ pub struct ModSpec {
     /// Lowest accepted release channel (default: release, falls back with a warning).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<Channel>,
-    /// For `source = "url"`.
+    /// For `source = "url"`. With Modrinth and an exact `version`: where the file is, should Modrinth
+    /// no longer list that version (imported modpacks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// For `source = "file"`: path relative to the pack directory (or absolute).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// SHA-1 of the file. With Modrinth and an exact `version`: which of its files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha1: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
+    /// Folder inside the instance, e.g. `config/paxi/datapacks` (default: the one for `kind`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
     /// Also install optional dependencies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional_deps: Option<bool>,
@@ -244,17 +264,43 @@ impl ModSpec {
                 return false;
             }
         }
-        self.ident().eq_ignore_ascii_case(id)
-            || self.filename.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(id))
+        self.ident().eq_ignore_ascii_case(id) || self.url.as_deref() == Some(id) || self.file_name().is_some_and(|f| f.eq_ignore_ascii_case(id))
+    }
+
+    /// The name of its file, as far as pack.toml tells it.
+    fn file_name(&self) -> Option<String> {
+        match (&self.filename, self.source) {
+            (Some(name), _) => Some(name.clone()),
+            (None, Source::Url) => Some(util::percent_decode(util::url_last_segment(self.url.as_deref()?))),
+            // Also a path from Windows on another system.
+            (None, Source::File) => self.path.as_deref()?.rsplit(['/', '\\']).next().map(Into::into),
+            (None, _) => None,
+        }
     }
 
     /// Fingerprint of everything that affects resolution of this spec.
     pub fn resolution_fingerprint(&self) -> String {
-        crate::util::fingerprint(self)
+        util::fingerprint(self)
     }
 
     pub fn version_spec(&self) -> &str {
         self.version.as_deref().unwrap_or("latest")
+    }
+
+    /// An exact version is asked for.
+    pub fn is_pinned(&self) -> bool {
+        !matches!(self.version_spec(), "" | "latest")
+    }
+
+    /// Ask for the newest version instead of an exact one.
+    pub fn unpin(&mut self) {
+        self.version = None;
+        if matches!(self.source, Source::Modrinth | Source::Curseforge) {
+            // These name the file of the old version.
+            self.url = None;
+            self.sha1 = None;
+            self.filename = None;
+        }
     }
 }
 

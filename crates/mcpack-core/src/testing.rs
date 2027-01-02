@@ -1,24 +1,35 @@
 //! Automated client testing: readiness detection, smoke tests, world control, screenshots.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::diagnose::Diagnosis;
 use crate::error::{Error, Result};
-use crate::launch::{LaunchOptions, Session};
-use crate::{Launcher, LaunchResult};
+use crate::launch::control::SessionRef;
+use crate::launch::{memory, LaunchOptions};
+use crate::{util, LaunchResult, Launcher};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadyOutcome {
     /// Title screen reached (or in world when a world was requested).
     Ready,
+    /// The game runs, but shows an error instead.
+    Failed,
     /// The process exited before becoming ready.
     Exited,
     Timeout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Want {
+    Menu,
+    World,
+    /// Whichever comes first.
+    Any,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,8 +39,11 @@ pub struct ReadyResult {
     /// Last agent status (if the agent is available).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<serde_json::Value>,
-    /// How readiness was detected: `agent` or `log`.
+    /// How this was noticed: `agent`, `log`, `exit` or `timeout`.
     pub detected_by: String,
+    /// What the game shows instead of its menu or the world.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -53,23 +67,43 @@ pub struct WorldOptions {
 pub struct SmokeOptions {
     #[serde(default)]
     pub profile: Option<String>,
-    /// Overall timeout in seconds (default 300).
+    /// Overall timeout in seconds (default: 300, and 3 more for every mod).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     /// Leave the game running after the test (default false).
     #[serde(default)]
     pub keep_running: bool,
     /// Also enter a world after reaching the title screen.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "world_or_name")]
     pub world: Option<WorldOptions>,
     /// Commands to run in the world (requires `world`), outputs are returned.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub commands: Vec<String>,
     /// Take a screenshot at the end.
     #[serde(default)]
     pub screenshot: bool,
     #[serde(default)]
     pub username: Option<String>,
+    /// Start even when files are missing that only a person can download.
+    #[serde(default)]
+    pub allow_missing: bool,
+}
+
+fn world_or_name<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<WorldOptions>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(WorldOptions::default())),
+        Value::String(name) => Ok(Some(WorldOptions { name: Some(name), ..Default::default() })),
+        v => serde_json::from_value(v).map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(vec![]),
+        Value::String(one) => Ok(vec![one]),
+        v => serde_json::from_value(v).map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,9 +114,9 @@ pub struct CommandOutput {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SmokeResult {
-    /// passed | crashed | timeout | launch_failed | world_failed
+    /// passed | crashed | timeout | launch_failed | load_failed | world_failed
     pub outcome: String,
     pub passed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,110 +141,198 @@ pub struct SmokeResult {
     pub error: Option<String>,
 }
 
-fn is_ready(status: &serde_json::Value, want_world: bool) -> bool {
-    let b = |k: &str| status.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
-    if want_world {
-        b("in_world") && !b("loading")
-    } else {
-        b("title_screen") && !b("loading")
+/// A mod's own menu counts as the menu once it has been there for this long.
+const OWN_MENU: Duration = Duration::from_secs(5);
+/// A screen that stays this long instead of the world wanted does not go away by itself.
+const STUCK: Duration = Duration::from_secs(60);
+/// How long an agent may stay silent before the log is believed instead.
+const SILENT_AGENT: Duration = Duration::from_secs(120);
+const POLL: Duration = Duration::from_millis(750);
+
+/// What the agent's status tells about the state waited for.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    There,
+    Loading,
+    /// Another screen of the game or a mod.
+    Screen(String),
+    Error(String),
+}
+
+fn look(st: &Value, want: Want) -> Seen {
+    let is = |k: &str| st[k].as_bool() == Some(true);
+    let (menu, world) = (is("title_screen"), is("in_world"));
+    if is("loading") {
+        return Seen::Loading;
+    }
+    if (menu && want != Want::World) || (world && want != Want::Menu) {
+        return Seen::There;
+    }
+    if let (Want::World, Some(why)) = (want, st["join_error"].as_str()) {
+        return Seen::Error(why.to_string());
+    }
+    let class = st["screen"].as_str().unwrap_or_default();
+    let name = class.rsplit(['.', '$']).next().unwrap_or_default();
+    // Mod loaders and the game itself show these when something does not work: LoadingErrorScreen,
+    // GuiModsMissing, GuiDupesFound, GuiWrongMinecraft, DatapackLoadFailureScreen, DisconnectedScreen …
+    const ERRORS: &[&str] = &["Error", "Missing", "Failure", "DupesFound", "WrongMinecraft", "SortingProblem", "Disconnected", "OutOfMemory", "RecoverWorldData"];
+    match ERRORS.iter().any(|e| name.contains(e)) {
+        true => Seen::Error(match st["screen_title"].as_str().filter(|t| !t.is_empty()) {
+            Some(title) => format!("the game shows an error: {title} ({name})"),
+            None => format!("the game shows an error ({name})"),
+        }),
+        false if class.is_empty() || world => Seen::Loading,
+        false => Seen::Screen(class.to_string()),
+    }
+}
+
+/// Finds out from the log when the game is there, for games without an agent.
+#[derive(Default)]
+struct LogSigns {
+    old_forge: bool,
+    there: Option<Instant>,
+}
+
+impl LogSigns {
+    fn read(&mut self, line: &str) {
+        // Forge before 1.13 starts the sound in the middle of loading the mods.
+        self.old_forge |= line.contains("Forge Mod Loader has identified");
+        let sign = match self.old_forge {
+            true => line.contains("Forge Mod Loader has successfully loaded"),
+            // The last step before the title screen; the second one is from before 1.7.
+            false => line.contains("Sound engine started") || line.contains("OpenAL initialized."),
+        };
+        if sign {
+            self.there = Some(Instant::now());
+        } else if self.old_forge && line.contains("Forge Mod Loader has identified") {
+            self.there = None;
+        }
     }
 }
 
 impl Launcher {
+    /// How long a pack may take to start: big ones need many minutes.
+    fn patience(&self, instance: &Path) -> Duration {
+        Duration::from_secs(300 + 3 * memory::count_mods(instance) as u64)
+    }
+
     /// Wait until the client reaches the title screen (or a world when `want_world`).
-    pub async fn wait_ready(&self, id: &str, timeout: Duration, want_world: bool) -> Result<ReadyResult> {
-        match self.session_ref(id)? {
-            crate::SessionRef::Local(s) => Ok(wait_ready_session(&s, timeout, want_world).await),
-            crate::SessionRef::Remote(rec) => {
-                let log_path = std::path::PathBuf::from(&rec.log_path);
-                let pid = rec.pid;
-                let probe = SessionProbe {
-                    running: &|| crate::registry::pid_alive(pid),
-                    log_contains: &|n: &str| crate::registry::read_log_file(&log_path).iter().any(|l| l.contains(n)),
-                    mark_ready: &|| {},
-                };
-                Ok(wait_ready_probe(&probe, rec.agent.as_ref(), timeout, want_world).await)
+    pub async fn wait_ready(&self, id: &str, timeout: Option<Duration>, want_world: bool) -> Result<ReadyResult> {
+        let s = self.session_ref(id)?;
+        let timeout = timeout.unwrap_or_else(|| self.patience(&s.instance_dir()));
+        Ok(self.wait_for(&s, timeout, if want_world { Want::World } else { Want::Menu }).await)
+    }
+
+    pub(crate) async fn wait_for(&self, s: &SessionRef, timeout: Duration, want: Want) -> ReadyResult {
+        let start = Instant::now();
+        let mut status: Option<Value> = None;
+        let mut last_answer: Option<Instant> = None;
+        let mut screen: Option<(String, Instant)> = None;
+        let (mut signs, mut lines_seen) = (LogSigns::default(), 0);
+        let (outcome, by, detail) = loop {
+            if !s.running() {
+                break (ReadyOutcome::Exited, "exit", None);
             }
+            if let Some(a) = s.agent() {
+                if let Ok(st) = a.call("status", json!({}), Duration::from_secs(3)).await {
+                    let seen = look(&st, want);
+                    if st["starting"].as_bool() != Some(true) {
+                        last_answer = Some(Instant::now());
+                    }
+                    let title = st["screen_title"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
+                    status = Some(st);
+                    match seen {
+                        Seen::There => break (ReadyOutcome::Ready, "agent", None),
+                        Seen::Error(why) => break (ReadyOutcome::Failed, "agent", Some(why)),
+                        Seen::Loading => screen = None,
+                        Seen::Screen(name) => {
+                            let since = screen.take().filter(|(n, _)| *n == name).map_or_else(Instant::now, |(_, t)| t);
+                            if want != Want::World && since.elapsed() >= OWN_MENU {
+                                break (ReadyOutcome::Ready, "agent", Some(format!("the menu is {name}")));
+                            }
+                            if want == Want::World && since.elapsed() >= STUCK {
+                                break (ReadyOutcome::Failed, "agent", Some(format!("the game shows \"{}\" instead", title.unwrap_or(name))));
+                            }
+                            screen = Some((name, since));
+                        }
+                    }
+                }
+            }
+            if want != Want::World {
+                self.new_log_lines(s, &mut lines_seen).iter().for_each(|l| signs.read(&l.text));
+                let patience = if s.agent().is_some() { SILENT_AGENT } else { Duration::from_secs(3) };
+                let silent = last_answer.is_none_or(|t| t.elapsed() >= SILENT_AGENT);
+                if silent && signs.there.is_some_and(|t| t.elapsed() >= patience) {
+                    break (ReadyOutcome::Ready, "log", None);
+                }
+            }
+            if start.elapsed() >= timeout {
+                break (ReadyOutcome::Timeout, "timeout", screen.map(|(name, _)| format!("the game shows {name}")));
+            }
+            tokio::time::sleep(POLL).await;
+        };
+        if let (ReadyOutcome::Ready, SessionRef::Local(s)) = (outcome, s) {
+            s.mark_ready();
         }
+        ReadyResult { outcome, elapsed_ms: start.elapsed().as_millis() as u64, status, detected_by: by.into(), detail }
     }
 
     /// Launch, wait for the title screen (and optionally a world), run commands, report.
     pub async fn smoke_test(&self, dir: &Path, opts: SmokeOptions) -> Result<SmokeResult> {
-        let timeout = Duration::from_secs(opts.timeout_secs.unwrap_or(300));
         let started = Instant::now();
         let profile = opts.profile.clone().unwrap_or_else(|| crate::pack::DEFAULT_PROFILE.to_string());
-        let mut result = SmokeResult {
-            outcome: "launch_failed".into(),
-            passed: false,
-            session: None,
-            time_to_menu_ms: None,
-            time_to_world_ms: None,
-            status: None,
-            commands: vec![],
-            screenshot: None,
-            diagnosis: None,
-            log_tail: vec![],
-            warnings: vec![],
-            still_running: false,
-            error: None,
+        let launch_opts = LaunchOptions {
+            profile: Some(profile.clone()),
+            agent: Some(true),
+            username: opts.username.clone(),
+            allow_missing: opts.allow_missing,
+            ..Default::default()
         };
-        let launch = self
-            .launch(
-                dir,
-                LaunchOptions { profile: Some(profile.clone()), agent: Some(true), username: opts.username.clone(), ..Default::default() },
-            )
-            .await;
-        let LaunchResult { session, sync, .. } = match launch {
+        let LaunchResult { session, sync, .. } = match self.launch(dir, launch_opts).await {
             Ok(l) => l,
-            Err(e) => {
-                result.error = Some(e.to_string());
-                return Ok(result);
-            }
+            Err(e) => return Ok(SmokeResult { outcome: "launch_failed".into(), error: Some(e.to_string()), ..Default::default() }),
         };
-        result.warnings = sync.warnings.clone();
+        let mut result = SmokeResult { session: Some(session.id.clone()), warnings: sync.warnings, ..Default::default() };
         let s = self.session(&session.id)?;
-        result.session = Some(s.id.clone());
+        let timeout = opts.timeout_secs.map_or_else(|| self.patience(&s.instance_dir), Duration::from_secs);
 
-        let ready = wait_ready_session(&s, timeout, false).await;
-        result.status = ready.status.clone();
-        match ready.outcome {
-            ReadyOutcome::Ready => {
-                result.time_to_menu_ms = Some(ready.elapsed_ms);
-                result.outcome = "passed".into();
-                result.passed = true;
-            }
-            ReadyOutcome::Exited => result.outcome = "crashed".into(),
-            ReadyOutcome::Timeout => result.outcome = "timeout".into(),
+        // Counted from the launch: downloads do not take away from it.
+        let launched = Instant::now();
+        let ready = self.wait_for(&SessionRef::Local(s.clone()), timeout, Want::Menu).await;
+        result.status = ready.status;
+        result.error = ready.detail.filter(|_| ready.outcome != ReadyOutcome::Ready);
+        result.outcome = match ready.outcome {
+            ReadyOutcome::Ready => "passed",
+            ReadyOutcome::Failed => "load_failed",
+            ReadyOutcome::Exited => "crashed",
+            ReadyOutcome::Timeout => "timeout",
         }
-
-        if result.passed {
+        .into();
+        if ready.outcome == ReadyOutcome::Ready {
+            result.time_to_menu_ms = Some(ready.elapsed_ms);
             if let Some(w) = &opts.world {
-                let remaining = timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(60));
-                match self.enter_world(&s, w, remaining).await {
+                let remaining = timeout.saturating_sub(launched.elapsed()).max(Duration::from_secs(180));
+                match self.world_enter(&s.id, w.clone(), remaining).await {
                     Ok(st) => {
                         result.time_to_world_ms = Some(started.elapsed().as_millis() as u64);
                         result.status = Some(st);
                         for c in &opts.commands {
-                            match self.agent_call(&s.id, "command", serde_json::json!({"command": c}), Duration::from_secs(60)).await {
-                                Ok(v) => result.commands.push(CommandOutput {
-                                    command: c.clone(),
-                                    output: v
-                                        .get("output")
-                                        .and_then(|o| o.as_array())
-                                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                                        .unwrap_or_default(),
-                                    error: None,
-                                }),
-                                Err(e) => result.commands.push(CommandOutput { command: c.clone(), output: vec![], error: Some(e.to_string()) }),
-                            }
+                            let r = self.game_command(&s.id, c).await;
+                            let lines = |v: &Value| v["output"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                            result.commands.push(CommandOutput {
+                                command: c.clone(),
+                                output: r.as_ref().map(lines).unwrap_or_default(),
+                                error: r.err().map(|e| e.to_string()),
+                            });
                         }
                     }
                     Err(e) => {
-                        result.passed = false;
-                        result.outcome = if s.running() { "world_failed".into() } else { "crashed".into() };
+                        result.outcome = "world_failed".into();
                         result.error = Some(e.to_string());
                     }
                 }
+            } else if !opts.commands.is_empty() {
+                result.warnings.push("commands need a world; none of them was run (give `world` as well)".into());
             }
             if opts.screenshot && s.running() {
                 match self.screenshot(&s.id).await {
@@ -218,150 +340,132 @@ impl Launcher {
                     Err(e) => result.warnings.push(format!("screenshot failed: {e}")),
                 }
             }
-        }
-
-        if !result.passed {
-            // Give the process a moment to flush crash output.
-            if s.running() && result.outcome == "crashed" {
-                s.wait_exit(Duration::from_secs(5)).await;
+            if !s.running() {
+                // Also when everything asked for had worked until then.
+                result.outcome = "crashed".into();
             }
-            result.diagnosis = self.diagnose(dir, &profile, Some(&s.id)).ok();
+        }
+        result.passed = result.outcome == "passed";
+        if !result.passed {
+            result.diagnosis = self.diagnose_since(dir, &profile, Some(&s.id), None, true).ok();
         }
         result.log_tail = s.logs(None, Some(40), None).into_iter().map(|l| l.text).collect();
         if !opts.keep_running && s.running() {
-            let _ = self.stop(&s.id, Duration::from_secs(20)).await;
+            self.stop(&s.id, None).await?;
+            if let Some(exit) = s.exit().filter(|e| e.crashed && result.passed) {
+                result.warnings.push(format!("the game crashed while it was closed{}", exit.crash_report.map(|r| format!(": {r}")).unwrap_or_default()));
+            }
         }
         result.still_running = s.running();
         Ok(result)
     }
 
-    async fn enter_world(&self, s: &Arc<Session>, w: &WorldOptions, timeout: Duration) -> Result<serde_json::Value> {
-        self.enter_world_by_id(&s.id, &s.instance_dir, w, timeout).await
-    }
-
-    async fn enter_world_by_id(&self, id: &str, instance_dir: &Path, w: &WorldOptions, timeout: Duration) -> Result<serde_json::Value> {
+    /// Create (or join, if it exists) a singleplayer world and wait until in-game.
+    pub async fn world_enter(&self, id: &str, w: WorldOptions, timeout: Duration) -> Result<Value> {
+        let s = self.session_ref(id)?;
+        let instance = s.instance_dir();
         let name = w.name.clone().unwrap_or_else(|| "mcpack-test".into());
-        let level_id = crate::util::safe_component(&name);
-        let exists = instance_dir.join("saves").join(&level_id).join("level.dat").exists();
-        if exists {
-            self.agent_call(id, "join_world", serde_json::json!({"level_id": level_id}), Duration::from_secs(10)).await?;
-        } else if w.create.unwrap_or(true) {
+        let exists = |folder: &str| instance.join("saves").join(folder).join("level.dat").is_file();
+        // The name of a world that is there, whoever made it; else one that is safe as a folder name.
+        let as_given = Path::new(&name).file_name().is_some_and(|n| n == name.as_str()) && exists(&name);
+        let level_id = if as_given { name.clone() } else { util::safe_component(&name) };
+        // The world the game is in would look like the one it is to enter.
+        if let Ok(st) = self.agent_call(id, "status", json!({}), Duration::from_secs(5)).await {
+            if st["in_world"].as_bool() == Some(true) {
+                if st["level_id"].as_str() == Some(&level_id) {
+                    return Ok(st);
+                }
+                self.world_leave(id, timeout).await?;
+            }
+        }
+        let fresh = !exists(&level_id);
+        if fresh {
+            if !w.create.unwrap_or(true) {
+                return Err(Error::NotFound(format!("world '{level_id}' does not exist")));
+            }
             // Created on disk (version-independent), then joined like any existing world.
             crate::world::create(
-                instance_dir,
+                &instance,
                 &crate::world::NewWorld {
                     level_id: level_id.clone(),
-                    name: name.clone(),
+                    name,
                     seed: w.seed,
                     game_mode: w.game_mode.clone().unwrap_or_else(|| "creative".into()),
                     flat: w.flat,
                     cheats: true,
                 },
             )?;
-            self.agent_call(id, "join_world", serde_json::json!({"level_id": level_id}), Duration::from_secs(10)).await?;
-        } else {
-            return Err(Error::NotFound(format!("world '{level_id}' does not exist")));
         }
-        let r = self.wait_ready(id, timeout, true).await?;
+        self.agent_call(id, "join_world", json!({"level_id": level_id, "fresh": fresh}), Duration::from_secs(10)).await?;
+        let r = self.wait_for(&s, timeout, Want::World).await;
+        let detail = r.detail.map(|d| format!(": {d}")).unwrap_or_default();
         match r.outcome {
             ReadyOutcome::Ready => Ok(r.status.unwrap_or_default()),
             ReadyOutcome::Exited => Err(Error::Launch("game exited while entering the world".into())),
-            ReadyOutcome::Timeout => Err(Error::Launch("timed out entering the world".into())),
+            ReadyOutcome::Failed => Err(Error::Launch(format!("cannot enter the world{detail}"))),
+            ReadyOutcome::Timeout => Err(Error::Launch(format!("timed out entering the world{detail}"))),
         }
     }
 
-    /// Create (or join, if it exists) a singleplayer world and wait until in-game.
-    pub async fn world_enter(&self, id: &str, opts: WorldOptions, timeout: Duration) -> Result<serde_json::Value> {
-        let inst = std::path::PathBuf::from(self.session_status(id)?.instance_dir);
-        self.enter_world_by_id(id, &inst, &opts, timeout).await
-    }
-
     /// Leave the current world and wait for the title screen.
-    pub async fn world_leave(&self, id: &str, timeout: Duration) -> Result<serde_json::Value> {
-        self.agent_call(id, "leave_world", serde_json::json!({}), Duration::from_secs(10)).await?;
-        let r = self.wait_ready(id, timeout, false).await?;
+    pub async fn world_leave(&self, id: &str, timeout: Duration) -> Result<Value> {
+        self.agent_call(id, "leave_world", json!({}), Duration::from_secs(10)).await?;
+        let r = self.wait_for(&self.session_ref(id)?, timeout, Want::Menu).await;
         match r.outcome {
             ReadyOutcome::Ready => Ok(r.status.unwrap_or_default()),
-            _ => Err(Error::Agent("did not return to the title screen".into())),
+            _ => Err(Error::Agent(format!("did not return to the title screen{}", r.detail.map(|d| format!(": {d}")).unwrap_or_default()))),
         }
     }
 
     /// Take a screenshot; returns the PNG path.
     pub async fn screenshot(&self, id: &str) -> Result<String> {
-        let v = self.agent_call(id, "screenshot", serde_json::json!({}), Duration::from_secs(30)).await?;
-        v.get("path")
-            .and_then(|p| p.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| Error::Agent("screenshot returned no path".into()))
+        let v = self.agent_call(id, "screenshot", json!({}), Duration::from_secs(30)).await?;
+        v["path"].as_str().map(str::to_string).ok_or_else(|| Error::Agent("screenshot returned no path".into()))
     }
 
     /// Run a server command in the current singleplayer world and return its output lines.
-    pub async fn game_command(&self, id: &str, command: &str) -> Result<serde_json::Value> {
-        self.agent_call(id, "command", serde_json::json!({"command": command}), Duration::from_secs(60)).await
+    pub async fn game_command(&self, id: &str, command: &str) -> Result<Value> {
+        self.agent_call(id, "command", json!({"command": command}), Duration::from_secs(60)).await
     }
 }
 
-pub(crate) async fn wait_ready_session(s: &Arc<Session>, timeout: Duration, want_world: bool) -> ReadyResult {
-    let probe = SessionProbe { running: &|| s.running(), log_contains: &|n: &str| s.log_contains(n), mark_ready: &|| s.mark_ready() };
-    wait_ready_probe(&probe, s.agent.as_ref(), timeout, want_world).await
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Abstracts over local sessions and sessions owned by another process.
-pub(crate) struct SessionProbe<'a> {
-    pub running: &'a (dyn Fn() -> bool + Sync),
-    pub log_contains: &'a (dyn Fn(&str) -> bool + Sync),
-    pub mark_ready: &'a (dyn Fn() + Sync),
-}
+    #[test]
+    fn menus_worlds_and_errors() {
+        let st = |screen: &str, title: bool, world: bool, loading: bool| json!({"screen": screen, "title_screen": title, "in_world": world, "loading": loading});
+        let menu = st("net.minecraft.client.gui.GuiMainMenu", true, false, false);
+        assert_eq!((look(&menu, Want::Menu), look(&menu, Want::Any)), (Seen::There, Seen::There));
+        assert_eq!(look(&menu, Want::World), Seen::Screen("net.minecraft.client.gui.GuiMainMenu".into()));
+        assert_eq!(look(&st("net.minecraft.client.gui.screens.TitleScreen", true, false, true), Want::Menu), Seen::Loading);
+        let world = json!({"screen": null, "in_world": true, "loading": false});
+        assert_eq!((look(&world, Want::World), look(&world, Want::Any), look(&world, Want::Menu)), (Seen::There, Seen::There, Seen::Loading));
+        // The menu of a mod, and error screens of mod loaders and the game.
+        assert!(matches!(look(&st("lumien.custommainmenu.gui.GuiCustom", false, false, false), Want::Menu), Seen::Screen(_)));
+        for e in [
+            "net.minecraftforge.fml.client.GuiModsMissing",
+            "net.minecraftforge.fml.client.GuiWrongMinecraft",
+            "net.neoforged.neoforge.client.gui.LoadingErrorScreen",
+            "net.minecraft.client.gui.screens.DatapackLoadFailureScreen",
+        ] {
+            assert!(matches!(look(&st(e, false, false, false), Want::Any), Seen::Error(_)), "{e}");
+        }
+        assert_eq!(look(&json!({"screen": "a.B", "join_error": "no such world"}), Want::World), Seen::Error("no such world".into()));
+        assert_eq!(look(&json!({"starting": true, "loading": true}), Want::Any), Seen::Loading);
+    }
 
-pub(crate) async fn wait_ready_probe(
-    s: &SessionProbe<'_>,
-    agent: Option<&crate::agent::AgentEndpoint>,
-    timeout: Duration,
-    want_world: bool,
-) -> ReadyResult {
-    let start = Instant::now();
-    let mut last_status = None;
-    let mut log_ready_at: Option<Instant> = None;
-    loop {
-        let elapsed = start.elapsed();
-        if !(s.running)() {
-            return ReadyResult { outcome: ReadyOutcome::Exited, elapsed_ms: elapsed.as_millis() as u64, status: last_status, detected_by: "exit".into() };
-        }
-        if elapsed >= timeout {
-            return ReadyResult { outcome: ReadyOutcome::Timeout, elapsed_ms: elapsed.as_millis() as u64, status: last_status, detected_by: "timeout".into() };
-        }
-        if let Some(a) = agent {
-            if let Ok(st) = a.call("status", serde_json::json!({}), Duration::from_secs(3)).await {
-                let ready = is_ready(&st, want_world);
-                last_status = Some(st);
-                if ready {
-                    if !want_world {
-                        (s.mark_ready)();
-                    }
-                    return ReadyResult {
-                        outcome: ReadyOutcome::Ready,
-                        elapsed_ms: start.elapsed().as_millis() as u64,
-                        status: last_status,
-                        detected_by: "agent".into(),
-                    };
-                }
-            }
-        } else if !want_world {
-            // No agent: the sound engine starting is the last step before the title screen
-            // ("OpenAL initialized." before Minecraft 1.7).
-            if log_ready_at.is_none() && ((s.log_contains)("Sound engine started") || (s.log_contains)("OpenAL initialized.")) {
-                log_ready_at = Some(Instant::now());
-            }
-            if log_ready_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(3)) {
-                (s.mark_ready)();
-                return ReadyResult {
-                    outcome: ReadyOutcome::Ready,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                    status: None,
-                    detected_by: "log".into(),
-                };
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(750)).await;
+    #[test]
+    fn signs_in_the_log() {
+        let there = |lines: &[&str]| {
+            let mut s = LogSigns::default();
+            lines.iter().for_each(|l| s.read(l));
+            s.there.is_some()
+        };
+        assert!(there(&["Sound engine started"]) && there(&["OpenAL initialized."]) && !there(&["Setting user: Player"]));
+        let old = ["Forge Mod Loader has identified 75 mods to load", "Sound engine started"];
+        assert!(!there(&old));
+        assert!(there(&[old[0], old[1], "Forge Mod Loader has successfully loaded 75 mods"]));
     }
 }

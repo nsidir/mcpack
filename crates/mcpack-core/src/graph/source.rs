@@ -215,12 +215,17 @@ impl Source {
         Ok(SourceReader { src: self, zip: if self.zip { Some(open_zip(&self.path)?) } else { None } })
     }
 
-    /// Jars the game loads (`mods/`, and old Forge's `mods/<version>/`); disabled files are not included.
+    /// Files the game loads as mods: `mods/`, and for old Forge zip files and `mods/<version>/` as well.
+    /// Disabled files are not included.
     pub fn mod_jars(&self) -> Vec<&FileEntry> {
-        self.files
-            .iter()
-            .filter(|f| f.rel.strip_prefix("mods/").is_some_and(|r| is_mod_jar(r) && r.matches('/').count() <= 1))
-            .collect()
+        let mc = self.minecraft.as_deref();
+        // Without knowing the versions, rather one too many than one too few.
+        let old = self.loader.zip(mc).is_none_or(|(l, mc)| crate::check::is_old_forge(l, mc));
+        let loads = |rel: &str| match rel.split_once('/') {
+            None => is_mod_jar(rel) || (old && mc.is_some() && rel.ends_with(".zip")),
+            Some((dir, file)) => old && mc.is_none_or(|mc| mc == dir) && !file.contains('/') && is_mod_jar(file),
+        };
+        self.files.iter().filter(|f| f.rel.strip_prefix("mods/").is_some_and(loads)).collect()
     }
 
     /// Changes whenever a listed file is added, removed or resized.

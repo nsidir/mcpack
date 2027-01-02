@@ -1,7 +1,7 @@
 import { Activity, CircleAlert, CircleCheck, Download, Info, LoaderCircle, Minus, Plus, Search, Settings, Square, Waypoints, X } from "lucide-react";
-import { isDesktop } from "../api";
+import { isDesktop, LOADER_LABEL } from "../api";
 import { importPack, isActive, stateLabel, useStore } from "../store";
-import { Dot, fmt, IconButton, Kbd, useNow } from "./ui";
+import { Bar, Dot, fmt, IconButton, Kbd, useNow } from "./ui";
 
 interface TauriWindow {
   minimize(): Promise<void>;
@@ -69,7 +69,7 @@ export function Sidebar() {
       <div className="side-head">
         <span className="eyebrow">Packs</span>
         <span style={{ display: "flex", gap: 2 }}>
-          <IconButton label={importing ? "Importing…" : "Import modpack (.mrpack, CurseForge .zip)"} size="sm" disabled={importing} onClick={() => void importPack()}>
+          <IconButton label={importing ? "Importing…" : "Import modpack (.mrpack, CurseForge .zip)"} size="sm" disabled={!!importing} onClick={() => void importPack()}>
             {importing ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}
           </IconButton>
           <IconButton label="New pack" size="sm" onClick={() => open("new-pack")}>
@@ -78,8 +78,15 @@ export function Sidebar() {
         </span>
       </div>
       <div className="side-list">
+        {importing && (
+          <div className="importing" role="status" title={importing.name}>
+            <div className="name truncate">{importing.name}</div>
+            <div className="meta truncate">{importing.work?.detail ? `Importing · ${importing.work.detail}` : "Importing…"}</div>
+            <Bar value={importing.work?.progress} />
+          </div>
+        )}
         {packs.map((p) => {
-          const st = instances[p.id]?.status;
+          const st = p.error ? undefined : instances[p.id]?.status;
           return (
             <button
               key={p.id}
@@ -94,9 +101,10 @@ export function Sidebar() {
                   {p.name}
                 </span>
                 <span className="meta">
-                  {p.minecraft} · {p.loader}
+                  {p.error ? "Cannot be read" : `${p.minecraft} · ${LOADER_LABEL[p.loader]}`}
                 </span>
               </span>
+              {p.error && <Dot tone="error" />}
               {st === "running" && <Dot tone="ok" />}
               {(st === "preparing" || st === "stopping") && <Dot tone="warn" pulse />}
               {st === "crashed" && <Dot tone="error" />}
@@ -134,7 +142,7 @@ export function StatusBar() {
 
   return (
     <footer className="statusbar">
-      {info?.mode === "mock" ? (
+      {!info ? null : info.mode === "mock" ? (
         <span className="item" title="The UI is running against a simulated backend. Nothing is downloaded or launched.">
           <Dot tone="warn" />
           Simulated backend
@@ -142,14 +150,14 @@ export function StatusBar() {
       ) : (
         <span className="item">
           <Dot tone="ok" />
-          mcpack {info?.version}
+          mcpack {info.version}
         </span>
       )}
       {live.map((p) => {
         const i = instances[p.id]!;
         return (
           <button key={p.id} type="button" onClick={() => selectPack(p.id)}>
-            <Dot tone={i.status === "running" ? "ok" : "warn"} pulse={i.status !== "running"} />
+            <Dot tone={i.status === "running" && !i.problem ? "ok" : "warn"} pulse={i.status !== "running"} />
             <span className="truncate">
               {p.name} · {stateLabel(i)}
               {i.status === "running" && i.agentPort != null && ` · agent :${i.agentPort}`}

@@ -4,445 +4,215 @@
 //! Desktop shell: hosts the UI and links mcpack-core in-process.
 //!
 //! - `mcpack_call(tool, args)` runs any core tool (same names as `mcpack call` / MCP) and rejects
-//!   with `{ code, message }` from `Error::code()`.
-//! - `mcpack://event` carries `BackendEvent`s (see app/src/api/types.ts): instance state with launch
-//!   phases/progress, batched log lines, agent status, content/pack refreshes, activity records.
-//!   Sessions and activity from *other* processes (e.g. an AI agent's `mcpack serve`) are picked up
-//!   from the on-disk registry and journal, so the UI shows everything regardless of who started it.
+//!   with `{ code, message, details }` from the core's `Error`.
+//! - `mcpack://event` carries `BackendEvent`s (see app/src/api/types.ts), made by [`bridge`].
+//! - `mcpack_instances`, `mcpack_log`, `mcpack_image`, `mcpack_open_home`: what the UI needs besides.
+//!
+//! What goes wrong is written to `<home>/logs/launcher.log`: a windowed app has no console.
 
-use std::collections::{HashMap, HashSet};
+mod bridge;
+
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use mcpack_core::events::Event;
-use mcpack_core::registry::{self, ActivityEntry};
+use base64::Engine;
+use bridge::Bridge;
+use mcpack_core::paths::Paths;
 use mcpack_core::tools::{self, CallContext};
-use mcpack_core::{Launcher, SessionStatus};
-use serde_json::{json, Value};
+use mcpack_core::{Error, Launcher};
+use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_opener::OpenerExt;
 
 const EVENT: &str = "mcpack://event";
+/// A new log file is begun when the old one is this long; that one is kept until the next time.
+const LOG_MAX: u64 = 1024 * 1024;
+/// No game window makes a larger picture.
+const IMAGE_MAX: u64 = 64 * 1024 * 1024;
 
-/// Tools whose success changes a pack's content or list entry.
-const MUTATING: &[&str] = &[
-    "pack_init", "pack_add", "pack_remove", "pack_set", "pack_unset", "resolve", "update", "doctor", "sync", "import_mrpack",
-    "pack_forget", "pack_delete", "watch_start", "watch_stop", "hot_apply", "import_pack",
-];
-
-struct AppState {
-    launcher: Launcher,
-    bridge: Arc<Bridge>,
-}
-
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 struct CallError {
     code: String,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Value>,
 }
 
-#[tauri::command]
-async fn mcpack_call(state: State<'_, AppState>, tool: String, args: Value) -> Result<Value, CallError> {
-    let r = tools::call(&state.launcher, &tool, args, &CallContext::new("app"))
-        .await
-        .map_err(|e| CallError { code: e.code().into(), message: e.to_string() });
-    // A just-started local session: remember its pack right away.
-    if let Ok(v) = &r {
-        if let Some(id) = v.pointer("/session/id").and_then(|x| x.as_str()) {
-            if let Ok(st) = state.launcher.session_status(id) {
-                state.bridge.learn(&st);
-            }
-        }
+impl CallError {
+    fn new(code: &str, message: impl Into<String>) -> Self {
+        Self { code: code.into(), message: message.into(), details: None }
     }
-    r
 }
 
-/// Current instance state per pack dir. The UI calls this once on startup: events emitted before
-/// the webview subscribed are gone, so a game that was already running (started by an earlier app
-/// run, the CLI or an agent) would otherwise look stopped and its Launch button stay clickable.
-#[tauri::command]
-async fn mcpack_instances(app: AppHandle, state: State<'_, AppState>) -> Result<Value, CallError> {
-    let l = state.launcher.clone();
-    let sessions = tauri::async_runtime::spawn_blocking(move || l.sessions()).await.unwrap_or_default();
-    for st in sessions.iter().filter(|s| s.running) {
-        state.bridge.learn(st);
-        let active = state
-            .bridge
-            .instances
-            .lock()
-            .unwrap()
-            .get(&st.pack_dir)
-            .and_then(|s| s.get("status").and_then(|x| x.as_str()).map(|x| x == "running" || x == "preparing"))
-            .unwrap_or(false);
-        if !active {
-            state.bridge.update_instance(&app, &st.pack_dir, Bridge::session_patch(st, false));
-        }
+impl From<Error> for CallError {
+    fn from(e: Error) -> Self {
+        Self { details: e.details(), ..Self::new(e.code(), e.to_string()) }
     }
-    let map = state.bridge.instances.lock().unwrap();
-    Ok(Value::Object(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()))
 }
 
-/// Per-pack UI state and bookkeeping for event translation.
+/// The launcher and what follows it. Made with the first call, so that the window can say what is
+/// wrong when that does not work, and try again.
 #[derive(Default)]
-struct Bridge {
-    /// session id → (pack dir, profile)
-    sessions: Mutex<HashMap<String, (String, String)>>,
-    /// sessions whose events arrive in-process (others are polled)
-    local: Mutex<HashSet<String>>,
-    /// pack dir → current InstanceState JSON (always emitted whole)
-    instances: Mutex<HashMap<String, Value>>,
-    /// pack dir → pending log lines (flushed in batches)
-    logs: Mutex<HashMap<String, Vec<Value>>>,
-    /// remote session id → next log seq to read
-    remote_offsets: Mutex<HashMap<String, u64>>,
-    /// activity id → last emitted status
-    activity_seen: Mutex<HashMap<String, String>>,
-    /// last agent status per pack (avoid re-emitting identical payloads)
-    agent_last: Mutex<HashMap<String, Value>>,
-}
+struct Shell(Mutex<Option<(Launcher, Arc<Bridge>)>>);
 
-impl Bridge {
-    fn learn(&self, st: &SessionStatus) {
-        self.sessions.lock().unwrap().insert(st.id.clone(), (st.pack_dir.clone(), st.profile.clone()));
-    }
-
-    fn pack_of(&self, session: &str, launcher: &Launcher) -> Option<(String, String)> {
-        if let Some(p) = self.sessions.lock().unwrap().get(session).cloned() {
-            return Some(p);
+impl Shell {
+    fn open(&self, app: &AppHandle) -> Result<(Launcher, Arc<Bridge>), CallError> {
+        let mut opened = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(both) = &*opened {
+            return Ok(both.clone());
         }
-        let st = launcher.session_status(session).ok()?;
-        self.learn(&st);
-        Some((st.pack_dir, st.profile))
-    }
-
-    /// Merge `patch` into the pack's instance state and emit the whole state.
-    fn update_instance(&self, app: &AppHandle, pack: &str, patch: Value) {
-        let state = {
-            let mut map = self.instances.lock().unwrap();
-            let cur = map.entry(pack.to_string()).or_insert_with(|| json!({"status": "stopped", "profile": "default"}));
-            if let (Some(c), Some(p)) = (cur.as_object_mut(), patch.as_object()) {
-                for (k, v) in p {
-                    if v.is_null() {
-                        c.remove(k);
-                    } else {
-                        c.insert(k.clone(), v.clone());
-                    }
-                }
+        let launcher = Launcher::new().map_err(|e| CallError::new("start", format!("the launcher could not start: {e}")))?;
+        let app = app.clone();
+        let bridge = Bridge::new(launcher.clone(), move |event| {
+            if let Err(e) = app.emit(EVENT, event) {
+                tracing::warn!("the window was not told: {e}");
             }
-            cur.clone()
-        };
-        let _ = app.emit(EVENT, json!({"type": "instance", "packId": pack, "state": state}));
-    }
-
-    fn session_patch(st: &SessionStatus, ready: bool) -> Value {
-        if st.running {
-            let waiting_agent = st.agent_port.is_some() && st.ready_after_ms.is_none() && !ready;
-            json!({
-                "status": if waiting_agent { "preparing" } else { "running" },
-                "profile": st.profile,
-                "phase": if waiting_agent { json!("agent") } else { Value::Null },
-                "detail": if waiting_agent { json!("Waiting for the title screen") } else { Value::Null },
-                "progress": Value::Null,
-                "startedAt": st.started_ms,
-                "pid": st.pid,
-                "agentPort": st.agent_port,
-                "hotswapPort": st.hotswap_port,
-                "exitCode": Value::Null,
-            })
-        } else {
-            let crashed = st.exit.as_ref().is_some_and(|e| e.crashed);
-            json!({
-                "status": if crashed { "crashed" } else { "stopped" },
-                "profile": st.profile,
-                "phase": Value::Null, "progress": Value::Null, "detail": Value::Null,
-                "pid": Value::Null, "agentPort": Value::Null, "hotswapPort": Value::Null, "startedAt": Value::Null,
-                "exitCode": st.exit.as_ref().and_then(|e| e.code),
-            })
-        }
-    }
-
-    fn push_log(&self, pack: &str, seq: u64, t: u64, level: &str, source: &str, text: String) {
-        let level = match level {
-            "fatal" | "error" => "error",
-            "warn" => "warn",
-            "debug" => "debug",
-            _ => "info",
-        };
-        self.logs
-            .lock()
-            .unwrap()
-            .entry(pack.to_string())
-            .or_default()
-            .push(json!({"id": seq, "t": t, "level": level, "source": source, "text": text}));
-    }
-
-    fn flush_logs(&self, app: &AppHandle) {
-        let batches: Vec<(String, Vec<Value>)> = self.logs.lock().unwrap().drain().collect();
-        for (pack, lines) in batches {
-            if !lines.is_empty() {
-                let _ = app.emit(EVENT, json!({"type": "log", "packId": pack, "lines": lines}));
-            }
-        }
-    }
-
-    /// Emit an activity record unless this exact (id, status) was already sent.
-    fn emit_activity(&self, app: &AppHandle, e: &ActivityEntry) -> bool {
-        {
-            let mut seen = self.activity_seen.lock().unwrap();
-            if seen.get(&e.id) == Some(&e.status) {
-                return false;
-            }
-            seen.insert(e.id.clone(), e.status.clone());
-        }
-        let _ = app.emit(EVENT, json!({"type": "activity", "event": activity_json(e)}));
-        true
+        });
+        bridge.start();
+        *opened = Some((launcher.clone(), bridge.clone()));
+        Ok((launcher, bridge))
     }
 }
 
-/// ActivityEntry → UI ActivityEvent.
-fn activity_json(e: &ActivityEntry) -> Value {
-    json!({
-        "id": e.id,
-        "t": e.ts,
-        "origin": e.origin,
-        "client": e.client,
-        "tool": e.tool,
-        "packId": e.pack,
-        "summary": summarize(e),
-        "status": e.status,
-        "durationMs": e.duration_ms,
-        "errorCode": e.error_code,
-        "params": e.args,
-        "result": e.result,
-    })
-}
-
-fn summarize(e: &ActivityEntry) -> String {
-    if let Some(err) = &e.error {
-        return err.chars().take(160).collect();
-    }
-    let a = &e.args;
-    let get = |k: &str| a.get(k).and_then(|v| v.as_str()).map(str::to_string);
-    let pack_name = e.pack.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string());
-    let s = match e.tool.as_str() {
-        "pack_add" => format!("Add {}", get("id").or(get("slug")).or(get("path")).or(get("url")).unwrap_or_default()),
-        "pack_remove" => format!("Remove {}", get("id").or(get("slug")).unwrap_or_default()),
-        "pack_set" => format!("Set {} = {}", get("path").unwrap_or_default(), a.get("value").map(|v| v.to_string()).unwrap_or_default()),
-        "pack_unset" => format!("Unset {}", get("path").unwrap_or_default()),
-        "pack_init" => format!("Create pack {}", get("name").unwrap_or_default()),
-        "launch" => format!("Launch profile {}", get("profile").unwrap_or_else(|| "default".into())),
-        "smoke_test" => match e.result.as_ref().and_then(|r| r.get("passed")).and_then(|v| v.as_bool()) {
-            Some(true) => "Smoke test passed".into(),
-            Some(false) => format!(
-                "Smoke test failed: {}",
-                e.result.as_ref().and_then(|r| r.get("outcome")).and_then(|v| v.as_str()).unwrap_or("?")
-            ),
-            None => "Smoke test".into(),
-        },
-        "game_command" => format!("/{}", get("command").unwrap_or_default().trim_start_matches('/')),
-        "agent_call" => format!("Agent {}", get("method").unwrap_or_default()),
-        "doctor" => {
-            let n = e.result.as_ref().and_then(|r| r.get("actions")).and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0);
-            format!("Doctor: {n} fix(es)")
-        }
-        other => other.replace('_', " "),
+#[tauri::command]
+async fn mcpack_call(app: AppHandle, shell: State<'_, Shell>, tool: String, args: Value) -> Result<Value, CallError> {
+    let (launcher, bridge) = shell.open(&app)?;
+    let pack = args.get("pack").and_then(Value::as_str).map(str::to_string);
+    let call = bridge.begin(&tool, pack.as_deref());
+    // In a task of its own: should it panic, the UI gets an error and not a spinner without end.
+    let run = {
+        let tool = tool.clone();
+        tauri::async_runtime::spawn(async move { tools::call(&launcher, &tool, args, &CallContext::new("app")).await })
     };
-    match pack_name {
-        Some(p) if !s.is_empty() => format!("{s} · {p}"),
-        _ => s,
-    }
+    let result = match run.await {
+        Ok(r) => r.map_err(CallError::from),
+        Err(e) => Err(CallError::new("internal", format!("something in mcpack broke while doing this ({e}); see logs/launcher.log in its folder"))),
+    };
+    bridge.end(call, &tool, pack.as_deref()).await;
+    result
 }
 
-fn spawn_bridge(app: AppHandle, launcher: Launcher, bridge: Arc<Bridge>) {
-    // 1) In-process events.
-    {
-        let app = app.clone();
-        let launcher = launcher.clone();
-        let bridge = bridge.clone();
-        let mut rx = launcher.subscribe();
-        tauri::async_runtime::spawn(async move {
-            loop {
-                let ev = match rx.recv().await {
-                    Ok(e) => e,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => break,
-                };
-                match ev {
-                    Event::Log { session, seq, t, level, source, text } => {
-                        bridge.local.lock().unwrap().insert(session.clone());
-                        if let Some((pack, _)) = bridge.pack_of(&session, &launcher) {
-                            bridge.push_log(&pack, seq, t, &level, &source, text);
-                        }
-                    }
-                    Event::Session { session, state, status } => {
-                        bridge.local.lock().unwrap().insert(session.clone());
-                        bridge.learn(&status);
-                        bridge.update_instance(&app, &status.pack_dir, Bridge::session_patch(&status, state == "ready"));
-                        if !status.running {
-                            bridge.agent_last.lock().unwrap().remove(&status.pack_dir);
-                            let _ = app.emit(EVENT, json!({"type": "agent", "packId": status.pack_dir, "status": null}));
-                        }
-                    }
-                    Event::Progress { pack, profile, phase, fraction, detail, .. } => {
-                        if let Some(pack) = pack {
-                            bridge.update_instance(
-                                &app,
-                                &pack,
-                                json!({
-                                    "status": "preparing",
-                                    "profile": profile.unwrap_or_else(|| "default".into()),
-                                    "phase": phase,
-                                    "progress": fraction,
-                                    "detail": detail,
-                                    "exitCode": Value::Null,
-                                }),
-                            );
-                        }
-                    }
-                    Event::Activity { entry } => {
-                        bridge.emit_activity(&app, &entry);
-                        if entry.status == "ok" && MUTATING.contains(&entry.tool.as_str()) {
-                            refresh_pack(&app, &launcher, entry.pack.as_deref()).await;
-                        }
-                        // A failed launch leaves the pack "preparing": reset it.
-                        if entry.status == "error" && matches!(entry.tool.as_str(), "launch" | "smoke_test") {
-                            if let Some(p) = &entry.pack {
-                                bridge.update_instance(
-                                    &app,
-                                    p,
-                                    json!({"status": "stopped", "phase": Value::Null, "progress": Value::Null, "detail": entry.error}),
-                                );
-                            }
-                        }
-                    }
-                    Event::Watch { watch, event } => {
-                        let pack = event.pack.clone();
-                        let _ = app.emit(EVENT, json!({"type": "watch", "packId": pack, "watch": watch, "event": event}));
-                    }
-                }
-            }
-        });
-    }
-
-    // 2) Log batching (keeps the UI smooth when the game is chatty).
-    {
-        let app = app.clone();
-        let bridge = bridge.clone();
-        tauri::async_runtime::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                bridge.flush_logs(&app);
-            }
-        });
-    }
-
-    // 3) Polling: other processes' sessions + activity, and live agent status.
-    tauri::async_runtime::spawn(async move {
-        let mut last_remote: HashMap<String, String> = HashMap::new();
-        let mut tick: u64 = 0;
-        loop {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            tick += 1;
-            let sessions = {
-                let l = launcher.clone();
-                tauri::async_runtime::spawn_blocking(move || l.sessions()).await.unwrap_or_default()
-            };
-            let local = bridge.local.lock().unwrap().clone();
-            for st in &sessions {
-                bridge.learn(st);
-                if local.contains(&st.id) {
-                    continue;
-                }
-                // Session owned by another process: state changes + log tail.
-                let key = format!("{}|{:?}|{:?}", st.running, st.ready_after_ms, st.exit.as_ref().map(|e| e.code));
-                if last_remote.get(&st.id) != Some(&key) {
-                    if st.running || last_remote.contains_key(&st.id) {
-                        bridge.update_instance(&app, &st.pack_dir, Bridge::session_patch(st, false));
-                    }
-                    last_remote.insert(st.id.clone(), key);
-                }
-                if st.running {
-                    let since = *bridge.remote_offsets.lock().unwrap().get(&st.id).unwrap_or(&0);
-                    if let Ok(r) = launcher.logs(&st.id, Some(since), Some(2000), None) {
-                        for line in r.lines {
-                            let level = mcpack_core::events::log_level(&line.text).to_string();
-                            bridge.push_log(&st.pack_dir, line.seq, mcpack_core::util::now_millis(), &level, "game", line.text);
-                        }
-                        bridge.remote_offsets.lock().unwrap().insert(st.id.clone(), r.next_seq);
-                    }
-                }
-            }
-            // Live agent status for running sessions.
-            for st in sessions.iter().filter(|s| s.running && s.agent_port.is_some()) {
-                if let Ok(status) = launcher.agent_call(&st.id, "status", json!({}), Duration::from_millis(1500)).await {
-                    let changed = bridge.agent_last.lock().unwrap().get(&st.pack_dir) != Some(&status);
-                    if changed {
-                        bridge.agent_last.lock().unwrap().insert(st.pack_dir.clone(), status.clone());
-                        let _ = app.emit(EVENT, json!({"type": "agent", "packId": st.pack_dir, "status": status}));
-                    }
-                    let ready = status.get("title_screen").and_then(|v| v.as_bool()) == Some(true)
-                        || status.get("in_world").and_then(|v| v.as_bool()) == Some(true);
-                    let preparing = bridge
-                        .instances
-                        .lock()
-                        .unwrap()
-                        .get(&st.pack_dir)
-                        .and_then(|s| s.get("status").and_then(|x| x.as_str()).map(|x| x == "preparing"))
-                        .unwrap_or(false);
-                    if ready && preparing {
-                        bridge.update_instance(&app, &st.pack_dir, Bridge::session_patch(st, true));
-                    }
-                }
-            }
-            // Activity from other processes (journal tail), every ~3s.
-            if tick % 2 == 0 {
-                let home = launcher.ctx().paths.clone();
-                let entries = tauri::async_runtime::spawn_blocking(move || registry::read_activity(&home, 50, None, None))
-                    .await
-                    .unwrap_or_default();
-                for e in entries.iter().rev().filter(|e| e.origin != "app") {
-                    let emitted = bridge.emit_activity(&app, e);
-                    if emitted && e.status == "ok" && MUTATING.contains(&e.tool.as_str()) {
-                        refresh_pack(&app, &launcher, e.pack.as_deref()).await;
-                    }
-                }
-            }
-        }
-    });
+/// What every pack's game is doing. The UI asks when it opens: a game may run already, started by an
+/// earlier run of the app, the command line or an agent.
+#[tauri::command]
+async fn mcpack_instances(app: AppHandle, shell: State<'_, Shell>) -> Result<Value, CallError> {
+    Ok(shell.open(&app)?.1.instances().await)
 }
 
-/// Emit fresh `packs` and `content` events after a change.
-async fn refresh_pack(app: &AppHandle, launcher: &Launcher, pack: Option<&str>) {
-    let cx = CallContext::new("app");
-    if let Ok(packs) = tools::call(launcher, "pack_list", json!({}), &cx).await {
-        let _ = app.emit(EVENT, json!({"type": "packs", "packs": packs}));
+/// The end of the log of a pack's last game.
+#[tauri::command]
+async fn mcpack_log(app: AppHandle, shell: State<'_, Shell>, pack: String) -> Result<Value, CallError> {
+    Ok(shell.open(&app)?.1.log(&pack))
+}
+
+/// A screenshot of a game, as a `data:` URL.
+#[tauri::command]
+async fn mcpack_image(path: PathBuf) -> Result<String, CallError> {
+    let data = tauri::async_runtime::spawn_blocking(move || screenshot(&path)).await;
+    let data = data.map_err(|e| CallError::new("internal", e.to_string()))??;
+    Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(data)))
+}
+
+/// Only what games save as screenshots: the window has no business in other files.
+fn screenshot(path: &Path) -> Result<Vec<u8>, CallError> {
+    let is = |p: Option<&std::ffi::OsStr>, what: &str| p.is_some_and(|p| p.eq_ignore_ascii_case(what));
+    if !is(path.extension(), "png") || !is(path.parent().and_then(Path::file_name), "screenshots") {
+        return Err(CallError::new("invalid", format!("{} is no screenshot", path.display())));
     }
-    if let Some(p) = pack {
-        if let Ok(info) = tools::call(launcher, "pack_show", json!({"pack": p}), &cx).await {
-            let _ = app.emit(EVENT, json!({"type": "content", "packId": p, "content": info.get("content").cloned().unwrap_or(json!([]))}));
-        }
+    let io = |e| CallError::from(Error::io(path, e));
+    let len = std::fs::metadata(path).map_err(io)?.len();
+    if len > IMAGE_MAX {
+        return Err(CallError::new("invalid", format!("{} is too large to show", path.display())));
     }
+    std::fs::read(path).map_err(io)
+}
+
+/// Show the launcher's own folder (settings, logs, downloads) in the file manager.
+#[tauri::command]
+async fn mcpack_open_home(app: AppHandle) -> Result<(), CallError> {
+    let home = Paths::from_env().home;
+    std::fs::create_dir_all(&home).map_err(|e| CallError::from(Error::io(&home, e)))?;
+    app.opener().open_path(home.to_string_lossy(), None::<&str>).map_err(|e| CallError::new("open", format!("could not open {}: {e}", home.display())))
+}
+
+/// `<home>/logs/launcher.log` gets the core's warnings and everything that breaks.
+fn open_log(home: &Path) -> std::io::Result<()> {
+    let file = home.join("logs").join("launcher.log");
+    std::fs::create_dir_all(home.join("logs"))?;
+    if std::fs::metadata(&file).is_ok_and(|m| m.len() > LOG_MAX) {
+        std::fs::rename(&file, file.with_file_name("launcher.1.log"))?;
+    }
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(&file)?;
+    let _ = tracing_subscriber::fmt().with_writer(Mutex::new(log)).with_ansi(false).with_target(false).try_init();
+    Ok(())
+}
+
+/// The last resort: there is no window to show it in.
+fn say_goodbye(problem: &str) {
+    tracing::error!("{problem}");
+    eprintln!("{problem}");
+    rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("mcpack").set_description(problem).show();
 }
 
 fn main() {
-    let launcher = match Launcher::new() {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("mcpack: cannot initialize launcher: {e}");
-            std::process::exit(1);
+    let home = Paths::from_env().home;
+    if let Err(e) = open_log(&home) {
+        eprintln!("no log file in {}: {e}", home.display());
+    }
+    let main = std::thread::current().id();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("{info}");
+        eprintln!("{info}");
+        // Elsewhere only the call that broke is over; without this thread there is no window.
+        if std::thread::current().id() == main {
+            say_goodbye(&format!("mcpack has to close: {info}"));
         }
-    };
-    // Forget sessions that ended more than a day ago.
-    registry::prune_sessions(&launcher.ctx().paths, 24 * 3600 * 1000);
-    let bridge = Arc::new(Bridge::default());
-    tauri::Builder::default()
-        .manage(AppState { launcher: launcher.clone(), bridge: bridge.clone() })
+    }));
+    if cfg!(windows) && tauri::webview_version().is_err() {
+        say_goodbye(
+            "mcpack shows its window with the \"Microsoft Edge WebView2 Runtime\", which is missing on this computer.\n\n\
+             Install it from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and start mcpack again.",
+        );
+        std::process::exit(1);
+    }
+    let app = tauri::Builder::default()
+        .manage(Shell::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![mcpack_call, mcpack_instances])
-        .setup(move |app| {
-            spawn_bridge(app.handle().clone(), launcher.clone(), bridge.clone());
-            Ok(())
-        })
-        .run(tauri::generate_context!())
-        .expect("failed to start mcpack");
+        .invoke_handler(tauri::generate_handler![mcpack_call, mcpack_instances, mcpack_log, mcpack_image, mcpack_open_home])
+        .run(tauri::generate_context!());
+    if let Err(e) = app {
+        say_goodbye(&format!("mcpack could not open its window: {e}"));
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_screenshots_are_shown() {
+        let d = tempfile::tempdir().unwrap();
+        let shots = d.path().join("screenshots");
+        std::fs::create_dir(&shots).unwrap();
+        std::fs::write(shots.join("2027-01-02.png"), b"picture").unwrap();
+        std::fs::write(shots.join("notes.txt"), b"text").unwrap();
+        std::fs::write(d.path().join("secret.png"), b"other").unwrap();
+        assert_eq!(screenshot(&shots.join("2027-01-02.png")).unwrap(), b"picture");
+        for (path, code) in [(shots.join("notes.txt"), "invalid"), (d.path().join("secret.png"), "invalid"), (shots.join("gone.png"), "io")] {
+            assert_eq!(screenshot(&path).unwrap_err().code, code, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn the_log_is_begun_anew_when_long() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("logs/launcher.log");
+        open_log(d.path()).unwrap();
+        std::fs::write(&file, vec![b'x'; LOG_MAX as usize + 1]).unwrap();
+        open_log(d.path()).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+        assert!(d.path().join("logs/launcher.1.log").is_file());
+    }
 }

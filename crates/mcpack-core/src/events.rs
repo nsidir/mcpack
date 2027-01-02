@@ -23,9 +23,9 @@ pub enum Event {
     },
     Session {
         session: String,
-        /// starting | ready | exited | crashed | stopped
+        /// starting | ready | problem | exited | crashed | stopped
         state: String,
-        status: SessionStatus,
+        status: Box<SessionStatus>,
     },
     Progress {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,11 +41,11 @@ pub enum Event {
         detail: String,
     },
     Activity {
-        entry: ActivityEntry,
+        entry: Box<ActivityEntry>,
     },
     Watch {
         watch: String,
-        event: WatchEvent,
+        event: Box<WatchEvent>,
     },
 }
 

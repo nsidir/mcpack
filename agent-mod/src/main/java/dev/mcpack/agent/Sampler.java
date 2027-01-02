@@ -222,6 +222,15 @@ final class Sampler {
             r.pendingAlloc = 0;
         }
         if (stacks.size() > MAX_STACKS) shrink();
+        if (ticks % 1000 == 0) forgetIdle();
+    }
+
+    /** Some mods start a thread for every little thing: those that are gone and did nothing are not worth keeping. */
+    private void forgetIdle() {
+        for (java.util.Iterator<Row> i = rows.values().iterator(); i.hasNext(); ) {
+            Row r = i.next();
+            if (r.lastSeen != lastNs && r.cpu < 1000000) i.remove();
+        }
     }
 
     /** Remember what a main thread was waiting for: the lock's owner, or the calls it waits in. */

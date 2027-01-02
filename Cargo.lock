@@ -815,12 +815,13 @@ dependencies = [
 
 [[package]]
 name = "mcpack-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "dirs",
  "flate2",
  "futures",
  "hex",
+ "libc",
  "md-5",
  "notify",
  "rand",
@@ -836,12 +837,13 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
 [[package]]
 name = "mcpack-mcp"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

@@ -1,9 +1,9 @@
-import { Activity, Camera, ChevronRight, Copy, LoaderCircle, MemoryStick, Play, RefreshCw } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { backend, type Hot, type LeakReport, type ModReport, type Pack, type PhaseReport, type RuntimeReport, RUNTIME_EXPORTS, type ThreadReport } from "../api";
+import { Activity, Camera, ChevronRight, CircleAlert, CircleCheck, Copy, FileText, LoaderCircle, MemoryStick, Play, RefreshCw, ScanSearch, Stethoscope, Wrench } from "lucide-react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { backend, type DoctorReport, type Hot, type LeakReport, type ModReport, type Pack, type PhaseReport, type Problem, type RuntimeReport, RUNTIME_EXPORTS, type ThreadReport } from "../api";
 import { grey, LineChart, PartBar, slot, Stats } from "../components/charts";
-import { Badge, Button, copy, Empty, fmt, IconButton, Segmented, useNow } from "../components/ui";
-import { launch, profileOf, useStore } from "../store";
+import { Badge, Bar, Button, copy, Empty, fmt, IconButton, Segmented, useNow } from "../components/ui";
+import { examine, type Health, isActive, launch, openFolder, plural, useProfile, useStore } from "../store";
 import { ProblemRow } from "./GraphTab";
 
 const PHASE: Record<PhaseReport["name"], string> = { startup: "Starting", menu: "Menu", world: "In a world", sample: "Sample" };
@@ -19,9 +19,121 @@ const mb = (v: number) => (v >= 1024 ? `${(v / 1024).toFixed(1)} GB` : `${v.toFi
 const pct = (v: number) => `${v < 10 ? v.toFixed(1) : Math.round(v)} %`;
 const secs = (ms: number) => (ms < 100 ? `${ms.toFixed(0)} ms` : fmt.duration(Math.round(ms)));
 
+// ------------------------------------------------------------------ health
+
+const EXAMS: { id: NonNullable<Health["busy"]>; label: string; busy: string; icon: ReactNode; hint: string }[] = [
+  { id: "check", label: "Check mods", busy: "Looking at the mods", icon: <ScanSearch size={13} />, hint: "Look for missing, doubled and conflicting mods, without starting the game" },
+  { id: "doctor", label: "Find and fix", busy: "Looking for problems and fixing them", icon: <Stethoscope size={13} />, hint: "The same, also with what the last crash says, and do what can be done about it: add missing mods, update broken ones" },
+  { id: "repair", label: "Repair files", busy: "Reading all files of the game", icon: <Wrench size={13} />, hint: "Read the whole game again and replace damaged files. Worlds and settings stay as they are." },
+];
+
+const FIXED: Record<string, (target: string) => string> = {
+  add_dependency: (t) => `Added ${t}`,
+  update_mod: (t) => `Updated ${t}`,
+  update_all: () => "Updated all content",
+  raise_memory: (t) => `More memory for the game: ${t.split("=").pop()!.trim()}`,
+  rename_file: (t) => `Renamed ${t}, so that it loads first`,
+};
+
+const Good = ({ children }: { children: ReactNode }) => (
+  <p className="panel-body row">
+    <CircleCheck size={15} className="tone-ok" />
+    {children}
+  </p>
+);
+
+function Problems({ list }: { list: Problem[] }) {
+  return (
+    <ul className="problems in-panel">
+      {list.map((p, i) => (
+        <ProblemRow key={i} p={p} />
+      ))}
+    </ul>
+  );
+}
+
+function DoctorResult({ r }: { r: DoctorReport }) {
+  return (
+    <>
+      {r.actions.length > 0 && (
+        <ul className="problems in-panel">
+          {r.actions.map((a, i) => (
+            <li key={i}>
+              {a.applied ? <CircleCheck size={15} className="tone-ok" /> : <CircleAlert size={15} className="tone-warn" />}
+              <div className="grow">
+                <div className="selectable">{a.applied ? (FIXED[a.kind]?.(a.target) ?? `${a.kind}: ${a.target}`) : `Could not fix: ${a.target}`}</div>
+                <div className="muted small selectable">{a.error ?? a.reason}</div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {r.remaining.length > 0 && <Problems list={r.remaining} />}
+      {r.ok && (
+        <Good>
+          {r.after_crash ? "Done what the crash called for. Launch the game to see whether it helped." : r.actions.length ? "No errors are left." : "Nothing to fix."}
+        </Good>
+      )}
+    </>
+  );
+}
+
+/** Is the pack sound? Buttons to look, fix and repair, and what came of it. */
+function HealthPanel({ pack }: { pack: Pack }) {
+  const health = useStore((s) => s.health[pack.id]);
+  const work = useStore((s) => s.work[pack.id]);
+  const active = useStore((s) => isActive(s.instances[pack.id]));
+  const crashed = useStore((s) => s.instances[pack.id]?.status === "crashed");
+  const { check, doctor, repair, busy } = health ?? {};
+  const exam = EXAMS.find((e) => e.id === busy);
+  return (
+    <section className="panel" aria-label="Pack health">
+      <div className="panel-head">
+        <h2>Pack health</h2>
+        <div className="row">
+          {EXAMS.map((e) => (
+            <Button key={e.id} size="sm" title={e.id === "repair" && active ? "Close the game first" : e.hint} disabled={!!busy || (e.id === "repair" && active)} onClick={() => void examine(pack, e.id)}>
+              {busy === e.id ? <LoaderCircle size={13} className="spin" /> : e.icon}
+              {e.label}
+            </Button>
+          ))}
+        </div>
+      </div>
+      {exam ? (
+        <div className="panel-body" role="status">
+          <p className="muted truncate">{work?.detail || `${exam.busy}…`}</p>
+          <Bar value={work?.progress} />
+        </div>
+      ) : check ? (
+        <>
+          {check.problems.length > 0 && <Problems list={check.problems} />}
+          {check.ok && <Good>{plural(check.mods_scanned, "mod")} looked at, {check.problems.length ? "no errors" : "no problems"}.</Good>}
+        </>
+      ) : doctor ? (
+        <DoctorResult r={doctor} />
+      ) : repair ? (
+        <>
+          {(repair.warnings?.length ?? 0) > 0 && <Problems list={repair.warnings!.map((message) => ({ kind: "repair", severity: "warning", message }))} />}
+          <Good>
+            {repair.ok
+              ? `${repair.checked.toLocaleString("en")} files of the game and all mods are in order.`
+              : `Replaced ${[repair.replaced > 0 && plural(repair.replaced, "file") + " of the game", repair.content.length > 0 && repair.content.join(", ")].filter(Boolean).join(" and ")}.`}
+          </Good>
+        </>
+      ) : (
+        <p className="panel-body faint">
+          {crashed ? "The last game crashed. “Find and fix” reads what it left behind, and does what can be done about it." : "Does a mod miss something, or does the game not start? Look here first."}
+        </p>
+      )}
+    </section>
+  );
+}
+
+// ------------------------------------------------------------- the last game
+
 export function DiagnosticsTab({ pack }: { pack: Pack }) {
   const instance = useStore((s) => s.instances[pack.id]);
-  const profile = profileOf(pack);
+  const profile = useProfile(pack);
   const running = instance?.status === "running";
   const source = useMemo(() => ({ pack: pack.id, profile }), [pack.id, profile]);
   const { run, toast, showInGraph, setTab } = useStore.getState();
@@ -48,6 +160,11 @@ export function DiagnosticsTab({ pack }: { pack: Pack }) {
     setLeak(null);
     void load();
   }, [source]);
+  // A game that ends has more to say.
+  const ended = instance?.status === "stopped" || instance?.status === "crashed";
+  useEffect(() => {
+    if (ended && rep) void load(undefined, true);
+  }, [ended]);
   // The recording of a running game is saved every 20 s; follow it while the latest is shown.
   const latest = rep?.recordings.filter((r) => r.kind === "session").at(-1)?.file;
   const following = running && (!rep || rep.kind === "log" || rep.file === latest);
@@ -79,18 +196,27 @@ export function DiagnosticsTab({ pack }: { pack: Pack }) {
   };
 
   if (!rep)
-    return error ? (
-      <Empty icon={<Activity size={28} strokeWidth={1.5} />} title="Could not read the last game" action={<Button onClick={() => void load()}>Try again</Button>}>
-        {error}
-      </Empty>
-    ) : (
-      <Empty icon={<LoaderCircle size={28} strokeWidth={1.5} className="spin" />} title="Reading the last game" />
+    return (
+      <div className="page-body">
+        <div className="stack">
+          <HealthPanel pack={pack} />
+          {error ? (
+            <Empty icon={<Activity size={28} strokeWidth={1.5} />} title="Could not read the last game" action={<Button onClick={() => void load()}>Try again</Button>}>
+              <span className="selectable">{error}</span>
+            </Empty>
+          ) : (
+            <Empty icon={<LoaderCircle size={28} strokeWidth={1.5} className="spin" />} title="Reading the last game" />
+          )}
+        </div>
+      </div>
     );
 
   const phases = rep.phases;
   // Playing says more than loading, once there is some of it.
   const cur = phases.find((p) => p.name === phase) ?? phases.find((p) => p.name === "world" && p.ms > 15_000) ?? phases.at(-1);
-  const problems = [...rep.findings, ...(rep.log?.problems ?? [])];
+  // What a crash was about comes before what is merely slow.
+  const problems = [...(rep.log?.problems ?? []), ...rep.findings];
+  const crash = rep.log?.crash_report;
   const names = new Map(phases.flatMap((p) => p.mods.filter((m) => !PLATFORM.has(m.id)).map((m) => [m.id, m.name] as const)));
   const recordings = [...rep.recordings].reverse();
   const t = rep.timeline;
@@ -142,20 +268,45 @@ export function DiagnosticsTab({ pack }: { pack: Pack }) {
       </div>
       <div className="page-body">
         <div className="stack">
+          <HealthPanel pack={pack} />
+          {(problems.length > 0 || crash) && (
+            <section className="panel" aria-label="Findings">
+              <div className="panel-head">
+                <h2>{crash ? "The last game crashed" : "Findings in the last game"}</h2>
+                {crash && (
+                  <Button size="sm" title={crash} onClick={() => openFolder(pack)}>
+                    <FileText size={13} />
+                    Open its folder
+                  </Button>
+                )}
+              </div>
+              {crash && (
+                <p className="panel-body selectable">
+                  {rep.log?.crash_description && <span style={{ fontWeight: 500 }}>{rep.log.crash_description}</span>} <span className="faint mono wrap">{crash.split(/[\\/]/).slice(-2).join("/")}</span>
+                </p>
+              )}
+              <ul className="problems in-panel">
+                {problems.map((p, i) => (
+                  <ProblemRow key={i} p={p} known={names} onShow={showInGraph} />
+                ))}
+              </ul>
+            </section>
+          )}
+
           {rep.kind === "log" ? (
             <Empty
               icon={<Activity size={28} strokeWidth={1.5} />}
               title="No recorded game yet"
               action={
                 !running && (
-                  <Button variant="primary" onClick={() => launch(pack)}>
+                  <Button variant="primary" onClick={() => void launch(pack)}>
                     <Play size={13} fill="currentColor" />
                     Launch
                   </Button>
                 )
               }
             >
-              Every game launched from here records which threads and mods use the CPU and how memory develops. Play once, then come back{rep.log?.problems.length ? ". The last log has some findings:" : "."}
+              Every game launched from here records which threads and mods use the CPU and how memory develops. Play once, then come back.
             </Empty>
           ) : (
             <Stats
@@ -167,19 +318,6 @@ export function DiagnosticsTab({ pack }: { pack: Pack }) {
                 { label: "Garbage collection", value: pct(rep.memory.gc_pct), note: `${rep.memory.gc_count} times, ${secs(rep.memory.gc_ms)}` },
               ]}
             />
-          )}
-
-          {problems.length > 0 && (
-            <section className="panel">
-              <div className="panel-head">
-                <h2>Findings</h2>
-              </div>
-              <ul className="problems in-panel">
-                {problems.map((p, i) => (
-                  <ProblemRow key={i} p={p} known={names} onShow={showInGraph} />
-                ))}
-              </ul>
-            </section>
           )}
 
           {leak && <Leaks leak={leak} known={names} onShow={showInGraph} />}

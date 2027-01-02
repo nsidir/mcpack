@@ -2,9 +2,12 @@
 
 use std::path::Path;
 
-use crate::error::{Error, IoContext, Result};
+use crate::error::{Error, Result};
 use crate::pack::edit::json_to_value;
-use crate::util;
+use crate::util::{self, TextFile};
+
+mod forgecfg;
+pub(crate) mod json5;
 
 /// Flatten a patch table into (path, value) pairs. Nested tables recurse; keys containing
 /// dots are split (`"a.b" = 1` == `[a] b = 1`).
@@ -39,82 +42,106 @@ pub fn scalar_string(v: &toml::Value) -> String {
     }
 }
 
-/// Patch `path`; returns whether content changed. With `dry_run`, nothing is written.
+/// Patch `path`; returns whether a value changed. With `dry_run`, nothing is written.
 pub fn patch(path: &Path, table: &toml::Table, dry_run: bool) -> Result<bool> {
+    let pairs = flatten(table);
+    if pairs.is_empty() {
+        return Ok(false);
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    let existing = if path.exists() { Some(std::fs::read_to_string(path).ctx(path)?) } else { None };
-    let pairs = flatten(table);
-    let new_text = match ext.as_str() {
-        "json" | "json5" | "jsonc" | "mcmeta" => {
-            let before: serde_json::Value = match &existing {
-                Some(t) if !t.trim().is_empty() => serde_json::from_str(&strip_json_comments(t))
-                    .map_err(|e| Error::Invalid(format!("{}: cannot parse as JSON: {e}", path.display())))?,
-                _ => serde_json::Value::Object(Default::default()),
-            };
-            let mut after = before.clone();
-            for (p, v) in &pairs {
-                set_json(&mut after, p, toml_to_json(v));
-            }
-            if after == before && existing.is_some() {
-                return Ok(false);
-            }
-            serde_json::to_string_pretty(&after)? + "\n"
-        }
-        "toml" => {
-            let mut doc: toml_edit::DocumentMut = existing.as_deref().unwrap_or("").parse()?;
-            for (p, v) in &pairs {
-                let val = json_to_value(&toml_to_json(v))?;
-                crate::pack::edit::set_path(doc.as_item_mut(), p, toml_edit::Item::Value(val))?;
-            }
-            doc.to_string()
-        }
-        "properties" | "cfg" | "conf" => patch_lines(existing.as_deref().unwrap_or(""), &pairs, '='),
-        "txt" => patch_lines(existing.as_deref().unwrap_or(""), &pairs, ':'),
-        other => {
-            return Err(Error::Invalid(format!(
-                "unsupported config format '.{other}' for {} (supported: json, json5/jsonc, toml, properties, cfg, txt)",
-                path.display()
-            )))
-        }
-    };
-    if existing.as_deref() == Some(new_text.as_str()) {
+    let existing = TextFile::read_if_exists(path)?;
+    let old = existing.as_ref().map(|t| t.text.as_str()).unwrap_or("");
+    let new = patch_text(&ext, old, &pairs).map_err(|e| match e {
+        Error::Invalid(m) => Error::Invalid(format!("{}: {m}", path.display())),
+        e => Error::Invalid(format!("{}: {e}", path.display())),
+    })?;
+    if existing.is_some() && new == old {
         return Ok(false);
     }
     if !dry_run {
-        util::write_atomic(path, new_text.as_bytes())?;
+        let bytes = existing.as_ref().map_or_else(|| new.clone().into_bytes(), |t| t.encode(&new));
+        util::write_atomic(path, &bytes)?;
     }
     Ok(true)
 }
 
-fn set_json(root: &mut serde_json::Value, path: &[String], v: serde_json::Value) {
-    let mut cur = root;
-    for (i, key) in path.iter().enumerate() {
-        let last = i == path.len() - 1;
-        if let Ok(idx) = key.parse::<usize>() {
-            if cur.as_array().is_some_and(|a| idx < a.len()) {
-                let arr = cur.as_array_mut().expect("array");
-                if last {
-                    arr[idx] = v;
-                    return;
+fn patch_text(ext: &str, old: &str, pairs: &[(Vec<String>, toml::Value)]) -> Result<String> {
+    let mut text = old.to_string();
+    match ext {
+        "json" | "json5" | "jsonc" | "mcmeta" => {
+            for (p, v) in pairs {
+                if let Some(t) = json5::set(&text, p, &toml_to_json(v))? {
+                    text = t;
                 }
-                cur = &mut arr[idx];
-                continue;
             }
         }
-        if !cur.is_object() {
-            *cur = serde_json::Value::Object(Default::default());
+        "toml" => {
+            let mut doc: toml_edit::DocumentMut = old.parse()?;
+            let mut changed = false;
+            for (p, v) in pairs {
+                changed |= set_toml(&mut doc, p, v)?;
+            }
+            // Writing it again can change white space, so only when there is a reason.
+            if changed {
+                text = doc.to_string();
+            }
         }
-        let obj = cur.as_object_mut().expect("object");
-        if last {
-            obj.insert(key.clone(), v);
-            return;
+        // Old Forge, recognised by its braces. In a file yet to be written only its entries have a category.
+        "cfg" if forgecfg::is_forge_cfg(old) || (old.trim().is_empty() && pairs.iter().all(|(p, _)| p.len() > 1)) => {
+            for (p, v) in pairs {
+                text = forgecfg::set(&text, p, v)?;
+            }
         }
-        cur = obj.entry(key.clone()).or_insert_with(|| serde_json::Value::Object(Default::default()));
+        "conf" if old.lines().any(|l| l.trim_end().ends_with('{')) => {
+            return Err(Error::Invalid("sections in .conf files are not supported; ship the whole file in overrides/ instead".into()));
+        }
+        "properties" | "cfg" | "conf" | "ini" => text = patch_lines(old, pairs, '='),
+        "txt" => {
+            // `options.txt` has `key:value`, `optionsshaders.txt` `key=value`.
+            let first = old.lines().filter(|l| !l.trim_start().starts_with(['#', '!'])).find_map(|l| l.chars().find(|c| matches!(c, ':' | '=')));
+            text = patch_lines(old, pairs, first.unwrap_or(':'));
+        }
+        other => {
+            return Err(Error::Invalid(format!(
+                "unsupported config format '.{other}' (supported: json, json5/jsonc, toml, properties, cfg, ini, txt); ship the whole file in overrides/ instead"
+            )))
+        }
     }
+    Ok(text)
+}
+
+/// Returns whether the value was another one. Names in the file may contain dots.
+fn set_toml(doc: &mut toml_edit::DocumentMut, path: &[String], v: &toml::Value) -> Result<bool> {
+    let mut full: Vec<String> = Vec::new();
+    let mut rest = path;
+    let mut at: Option<&toml_edit::Item> = Some(doc.as_item());
+    while !rest.is_empty() {
+        let hit = at.and_then(|i| {
+            let t = i.as_table_like()?;
+            (1..=rest.len()).rev().find_map(|n| t.get(&rest[..n].join(".")).map(|i| (n, i)))
+        });
+        let (n, next) = hit.map_or((1, None), |(n, i)| (n, Some(i)));
+        full.push(rest[..n].join("."));
+        rest = &rest[n..];
+        at = next;
+    }
+    let mut new = toml_to_json(v);
+    if let Some(old) = at.and_then(|i| i.as_value()) {
+        // `1.0` stays a decimal number when the patch says `2`.
+        if let (Some(_), Some(i)) = (old.as_float(), new.as_i64()) {
+            new = serde_json::json!(i as f64);
+        }
+        let old_json = toml::from_str::<toml::Table>(&format!("v = {}", old.to_string().trim())).ok().and_then(|t| t.get("v").map(toml_to_json));
+        if old_json.is_some_and(|o| json5::same(&o, &new)) {
+            return Ok(false);
+        }
+    }
+    crate::pack::edit::set_path(doc.as_item_mut(), &full, toml_edit::Item::Value(json_to_value(&new)?))?;
+    Ok(true)
 }
 
 fn patch_lines(text: &str, pairs: &[(Vec<String>, toml::Value)], sep: char) -> String {
@@ -122,72 +149,22 @@ fn patch_lines(text: &str, pairs: &[(Vec<String>, toml::Value)], sep: char) -> S
     for (p, v) in pairs {
         let key = p.join(".");
         let val = scalar_string(v);
-        let mut found = false;
-        for line in lines.iter_mut() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('#') || trimmed.starts_with('!') {
-                continue;
-            }
-            if let Some((k, _)) = line.split_once(sep) {
-                if k.trim() == key {
-                    *line = format!("{key}{sep}{val}");
-                    found = true;
-                    break;
+        let found = lines.iter_mut().filter(|l| !l.trim_start().starts_with(['#', '!'])).find_map(|l| {
+            let at = l.find(sep)?;
+            (l[..at].trim() == key).then_some((at, l))
+        });
+        match found {
+            Some((at, line)) => {
+                let old = &line[at + sep.len_utf8()..];
+                if old.trim() != val {
+                    let space = old.len() - old.trim_start().len();
+                    *line = format!("{}{}{val}", &line[..at + sep.len_utf8()], &old[..space]);
                 }
             }
-        }
-        if !found {
-            lines.push(format!("{key}{sep}{val}"));
+            None => lines.push(format!("{key}{sep}{val}")),
         }
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
-}
-
-/// Remove `//` and `/* */` comments outside strings (for json5/jsonc best-effort parsing).
-pub fn strip_json_comments(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let b: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    let mut in_str = false;
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            out.push(c);
-            if c == '\\' && i + 1 < b.len() {
-                out.push(b[i + 1]);
-                i += 2;
-                continue;
-            }
-            if c == '"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_str = true;
-            out.push(c);
-            i += 1;
-        } else if c == '/' && i + 1 < b.len() && b[i + 1] == '/' {
-            while i < b.len() && b[i] != '\n' {
-                i += 1;
-            }
-        } else if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
-                i += 1;
-            }
-            i += 2;
-        } else {
-            out.push(c);
-            i += 1;
-        }
-    }
-    // Trailing commas are common in json5: drop `,` before `}`/`]`.
-    let re = regex::Regex::new(r",(\s*[}\]])").expect("regex");
-    re.replace_all(&out, "$1").to_string()
+    lines.join("\n") + "\n"
 }
 
 #[cfg(test)]
@@ -204,12 +181,13 @@ mod tests {
         let f = d.path().join("c.json");
         std::fs::write(&f, "{\"quality\": {\"weather\": \"FANCY\", \"x\": 1}, // c\n \"keep\": true,}").unwrap();
         assert!(patch(&f, &t(r#""quality.weather" = "FAST""#), false).unwrap());
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let v = json5::parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
         assert_eq!(v["quality"]["weather"], "FAST");
         assert_eq!(v["quality"]["x"], 1);
         assert_eq!(v["keep"], true);
         // Idempotent.
         assert!(!patch(&f, &t(r#""quality.weather" = "FAST""#), false).unwrap());
+        assert!(std::fs::read_to_string(&f).unwrap().contains("}, // c\n"), "comments stay");
     }
 
     #[test]
@@ -228,6 +206,51 @@ mod tests {
         std::fs::write(&p, "# c\na=1\nb=2\n").unwrap();
         assert!(patch(&p, &t("b = 5\nc = \"z\""), false).unwrap());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "# c\na=1\nb=5\nc=z\n");
+    }
+
+    /// Mods on Windows write `\r\n`. That used to count as a change of the pack at every sync, and
+    /// asked for a restart each time.
+    #[test]
+    fn windows_line_ends_are_no_change() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, text, same, other, want) in [
+            ("a.properties", "a=1\r\nb = 2\r\n", "b = 2", "b = 3", "a=1\r\nb = 3\r\n"),
+            ("a.toml", "[x]\r\n\tb = 2 # two\r\n", "x.b = 2", "x.b = 3", "[x]\r\n\tb = 3 # two\r\n"),
+            ("a.cfg", "general {\r\n    I:b=2\r\n}\r\n", "general.b = 2", "general.b = 3", "general {\r\n    I:b=3\r\n}\r\n"),
+            ("a.json", "{\r\n  \"b\": 2\r\n}", "b = 2", "b = 3", "{\r\n  \"b\": 3\r\n}"),
+        ] {
+            let f = d.path().join(name);
+            std::fs::write(&f, text).unwrap();
+            assert!(!patch(&f, &t(same), false).unwrap(), "{name}");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), text, "{name}");
+            assert!(patch(&f, &t(other), false).unwrap(), "{name}");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn toml_names_with_dots_and_numbers() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.toml");
+        std::fs::write(&f, "[rules]\n\"minecraft:over.world\" = 1.0\nlist = [1, 2]\n").unwrap();
+        assert!(!patch(&f, &t(r#""rules.minecraft:over.world" = 1"#), false).unwrap());
+        assert!(!patch(&f, &t("rules.list = [1, 2]"), false).unwrap());
+        assert!(patch(&f, &t(r#""rules.minecraft:over.world" = 3"#), false).unwrap());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "[rules]\n\"minecraft:over.world\" = 3.0\nlist = [1, 2]\n");
+    }
+
+    #[test]
+    fn other_line_formats() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("optionsshaders.txt");
+        std::fs::write(&f, "#x\nshaderPack=a.zip\n").unwrap();
+        assert!(patch(&f, &t("shaderPack = \"BSL.zip\""), false).unwrap());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "#x\nshaderPack=BSL.zip\n");
+        let f = d.path().join("plain.cfg");
+        assert!(patch(&f, &t("a = 1"), false).unwrap());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "a=1\n");
+        let f = d.path().join("x.yaml");
+        assert!(patch(&f, &t("a = 1"), false).unwrap_err().to_string().contains("overrides/"));
     }
 
     #[test]

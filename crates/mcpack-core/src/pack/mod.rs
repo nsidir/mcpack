@@ -10,10 +10,13 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::{Error, IoContext, Result};
+use crate::util;
 use schema::*;
 
 pub const PACK_FILE: &str = "pack.toml";
 pub const DEFAULT_PROFILE: &str = "default";
+/// Folder of a pack for files that a person downloaded.
+pub const MANUAL_DIR: &str = "manual";
 
 /// A loaded pack directory.
 #[derive(Debug, Clone)]
@@ -133,11 +136,9 @@ impl Pack {
                 deep_merge(entry, table);
             }
             mods.retain(|m| !p.disable.iter().any(|d| m.matches(d)));
-            for m in &p.mods {
-                // A profile spec for the same project replaces the base one.
-                mods.retain(|b| !(b.source == m.source && b.ident().eq_ignore_ascii_case(&m.ident())));
-                mods.push(m.clone());
-            }
+            // A profile spec for the same project replaces the base one.
+            mods.retain(|b| !p.mods.iter().any(|m| b.source == m.source && b.ident().eq_ignore_ascii_case(&m.ident())));
+            mods.extend(p.mods.iter().cloned());
             if p.agent.is_some() {
                 agent = p.agent;
             }
@@ -184,6 +185,10 @@ impl Pack {
 }
 
 fn validate_spec(m: &ModSpec) -> Result<()> {
+    // It names a folder of the file store, so nothing else may get in there.
+    if let Some(sha1) = m.sha1.as_deref().filter(|s| !util::is_sha1(s)) {
+        return Err(Error::Invalid(format!("'{sha1}' of {} is no SHA-1 (40 hexadecimal digits)", m.ident())));
+    }
     match m.source {
         Source::Modrinth | Source::Curseforge if m.id.as_deref().unwrap_or("").is_empty() => {
             Err(Error::Invalid(format!("{} mod entry needs `id`", m.source.as_str())))

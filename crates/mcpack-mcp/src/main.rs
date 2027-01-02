@@ -1,11 +1,11 @@
 //! `mcpack` — CLI and (optional) MCP server for the mcpack launcher.
 //!
-//!   mcpack call <tool> [json | key=value ...]   run any tool, print JSON
+//!   mcpack call <tool> [json | key=value ...]   run any tool, print JSON (`call` can be left out)
 //!   mcpack tools                                list tools
 //!   mcpack dev <pack> [profile]                 launch + hot reload + stream logs (Ctrl+C to stop)
 //!   mcpack serve                                MCP server over stdio (for AI agents)
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, Mutex};
 const HELP: &str = "mcpack — automation-first Minecraft launcher
 
 USAGE:
-  mcpack call <tool> [json | key=value ...]   Run a tool and print its JSON result
+  mcpack call <tool> [json | key=value ...]   Run a tool and print its JSON result (`call` can be left out)
   mcpack tools [name]                         List tools (or show one tool's arguments)
   mcpack dev <pack> [profile]                 Launch, hot-reload on file changes, stream logs
   mcpack serve                                Run as an MCP server on stdio (AI agents)
@@ -30,39 +30,72 @@ EXAMPLES:
   mcpack call pack_add pack=./mypack id=sodium
   mcpack call smoke_test pack=./mypack profile=test
   mcpack call pack_set '{\"pack\":\"./mypack\",\"path\":\"jvm.memory\",\"value\":\"6G\"}'
+  mcpack import_pack file=./modpack.zip
   mcpack dev ./mypack test
+
+`-` instead of the arguments reads them as JSON from stdin. Exit codes: 0 done, 1 failed (also a
+smoke_test that did not pass), 2 wrong usage.
 
 ENV: MCPACK_HOME (data dir), CURSEFORGE_API_KEY, MCPACK_USERNAME, MCPACK_JAVA, RUST_LOG";
 
-fn parse_args(rest: &[String]) -> Value {
-    if rest.is_empty() {
-        return json!({});
+/// Wrong usage: say so and end with code 2.
+fn usage(message: impl std::fmt::Display) -> ! {
+    eprintln!("{message}");
+    std::process::exit(2)
+}
+
+/// Print a result. Whoever reads it may stop early (`| head`), which is no reason to crash.
+fn show(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{text}").and_then(|_| out.flush());
+}
+
+fn show_json(v: &Value) {
+    show(&serde_json::to_string_pretty(v).unwrap_or_default());
+}
+
+fn parse_args(tool: &str, rest: &[String]) -> Result<Value, String> {
+    let object = |text: &str| match serde_json::from_str::<Value>(text) {
+        Ok(v) if v.is_object() => Ok(v),
+        Ok(_) => Err("the arguments must be a JSON object".to_string()),
+        Err(e) => Err(format!("invalid JSON arguments: {e}")),
+    };
+    match rest {
+        [one] if one.trim_start().starts_with('{') => return object(one),
+        [one] if one == "-" => {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s).map_err(|e| format!("cannot read the arguments from stdin: {e}"))?;
+            return object(&s);
+        }
+        _ => {}
     }
-    if rest.len() == 1 && rest[0].trim_start().starts_with('{') {
-        return serde_json::from_str(&rest[0]).unwrap_or_else(|e| {
-            eprintln!("invalid JSON arguments: {e}");
-            std::process::exit(2);
-        });
-    }
-    if rest.len() == 1 && rest[0] == "-" {
-        let mut s = String::new();
-        let _ = std::io::stdin().read_line(&mut s);
-        return serde_json::from_str(&s).unwrap_or(json!({}));
-    }
+    let defs = tools::all_definitions();
+    let props = defs.iter().find(|d| d["name"] == tool).map(|d| &d["inputSchema"]["properties"]);
     let mut map = serde_json::Map::new();
-    for kv in rest {
-        let Some((k, v)) = kv.split_once('=') else {
-            eprintln!("expected key=value, got '{kv}'");
-            std::process::exit(2);
+    let mut rest = rest.iter().peekable();
+    while let Some(arg) = rest.next() {
+        // `key=value`, `--key=value`, `--key value` and `--key` for yes.
+        let (key, text) = match (arg.split_once('='), arg.strip_prefix("--")) {
+            (Some((k, v)), _) => (k.trim_start_matches("--").to_string(), v.to_string()),
+            (None, Some(k)) => (k.to_string(), rest.next_if(|n| !n.starts_with("--") && !n.contains('=')).cloned().unwrap_or_else(|| "true".into())),
+            (None, None) => return Err(format!("expected key=value, got '{arg}'")),
         };
-        // Values that parse as JSON (numbers, bools, arrays, objects) are used as such.
-        let val = match serde_json::from_str::<Value>(v) {
-            Ok(j) if !j.is_string() => j,
-            _ => Value::String(v.to_string()),
-        };
-        map.insert(k.to_string(), val);
+        let has = |k: &str| props.is_some_and(|p| p.get(k).is_some());
+        let key = if has(&key) { key } else { Some(key.replace('-', "_")).filter(|k| has(k)).unwrap_or(key) };
+        let text_wanted = props.is_some_and(|p| p[&key]["type"] == "string");
+        map.insert(key, value_of(&text, text_wanted));
     }
-    Value::Object(map)
+    Ok(Value::Object(map))
+}
+
+/// Numbers, yes/no, lists and objects are taken as such, everything else as text: also numbers that
+/// would become others, like the version 1.20.
+fn value_of(text: &str, text_wanted: bool) -> Value {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::String(s)) => Value::String(s),
+        Ok(v) if !text_wanted && (!v.is_number() || serde_json::to_string(&v).is_ok_and(|t| t == text.trim())) => v,
+        _ => Value::String(text.to_string()),
+    }
 }
 
 fn init_logging(default: &str) {
@@ -90,57 +123,60 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        "call" => {
-            init_logging("info");
-            let Some(tool) = args.get(1) else {
-                eprintln!("usage: mcpack call <tool> [json | key=value ...]");
-                std::process::exit(2);
-            };
-            let launcher = launcher_or_exit();
-            let a = parse_args(&args[2..]);
-            match tools::call(&launcher, tool, a, &CallContext::new("cli")).await {
-                Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                    // Keep supervising a game this process launched, so its logs/state are captured.
-                    if tool == "launch" || (tool == "smoke_test" && v["still_running"].as_bool() == Some(true)) {
-                        wait_for_games(&launcher).await;
-                    }
-                }
-                Err(e) => {
-                    println!("{}", serde_json::to_string_pretty(&error_json(tool, &e)).unwrap_or_default());
-                    std::process::exit(1);
-                }
-            }
-        }
+        "call" => match args.get(1) {
+            Some(tool) => call(tool, &args[2..]).await,
+            None => usage("usage: mcpack call <tool> [json | key=value ...]"),
+        },
         "tools" => {
             let defs = tools::definitions();
             match args.get(1) {
                 // One tool: the full description (the list shows one sentence each).
                 Some(name) => match tools::all_definitions().into_iter().find(|d| d["name"] == name.as_str()) {
-                    Some(d) => println!("{}", serde_json::to_string_pretty(&d).unwrap_or_default()),
-                    None => {
-                        eprintln!("unknown tool '{name}'");
-                        std::process::exit(2);
-                    }
+                    Some(d) => show_json(&d),
+                    None => usage(format!("unknown tool '{name}' (`mcpack tools` lists them)")),
                 },
                 None => {
                     for d in defs {
-                        println!("{:<20} {}", d["name"].as_str().unwrap_or(""), d["description"].as_str().unwrap_or(""));
+                        show(&format!("{:<20} {}", d["name"].as_str().unwrap_or(""), d["description"].as_str().unwrap_or("")));
                     }
                 }
             }
         }
         "dev" => {
             init_logging("info");
-            let Some(pack) = args.get(1) else {
-                eprintln!("usage: mcpack dev <pack> [profile]");
-                std::process::exit(2);
-            };
+            let Some(pack) = args.get(1) else { usage("usage: mcpack dev <pack> [profile]") };
             let profile = args.get(2).cloned().unwrap_or_else(|| "default".into());
             dev(pack, &profile).await;
         }
-        "version" | "--version" | "-V" => println!("mcpack {}", env!("CARGO_PKG_VERSION")),
-        _ => println!("{HELP}"),
+        "version" | "--version" | "-V" => show(&format!("mcpack {}", env!("CARGO_PKG_VERSION"))),
+        "--help" | "-h" => show(HELP),
+        // `mcpack help tool=launch` is the tool, `mcpack help` this text.
+        "help" if args.len() < 2 => show(HELP),
+        tool if tools::all_definitions().iter().any(|d| d["name"] == tool) => call(tool, &args[1..]).await,
+        other => usage(format!("unknown command '{other}'\n\n{HELP}")),
+    }
+}
+
+async fn call(tool: &str, args: &[String]) {
+    init_logging("info");
+    let a = parse_args(tool, args).unwrap_or_else(|e| usage(e));
+    let launcher = launcher_or_exit();
+    match tools::call(&launcher, tool, a, &CallContext::new("cli")).await {
+        Ok(v) => {
+            show_json(&v);
+            // Keep supervising a game this process launched, so its logs/state are captured.
+            let session = v.pointer("/session/id").or(v.get("session")).and_then(|s| s.as_str());
+            if let Some(s) = session.and_then(|id| launcher.session(id).ok()).filter(|s| s.running()) {
+                wait_for_game(&s).await;
+            }
+            if tool == "smoke_test" && v["passed"] != true {
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            show_json(&error_json(tool, &e));
+            std::process::exit(1);
+        }
     }
 }
 
@@ -154,16 +190,21 @@ fn launcher_or_exit() -> Launcher {
     }
 }
 
-async fn wait_for_games(l: &Launcher) {
+async fn wait_for_game(s: &mcpack_core::launch::Session) {
     eprintln!("[mcpack] game running; press Ctrl+C to detach (the game keeps running)");
-    loop {
-        if !l.sessions().into_iter().any(|s| s.running) {
-            break;
+    let ended = async {
+        loop {
+            if let Some(exit) = s.wait_exit(Duration::from_secs(3600)).await {
+                break exit;
+            }
         }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            _ = tokio::signal::ctrl_c() => break,
-        }
+    };
+    tokio::select! {
+        exit = ended => match exit.crashed {
+            true => eprintln!("[mcpack] the game crashed (it ended {}); `mcpack diagnose pack=\"{}\" profile={}` explains it", exit.how(), s.pack_dir.display(), s.profile),
+            false => eprintln!("[mcpack] the game ended"),
+        },
+        _ = tokio::signal::ctrl_c() => {}
     }
 }
 
@@ -175,8 +216,8 @@ async fn dev(pack: &str, profile: &str) {
         Ok(v) => v["session"]["id"].as_str().unwrap_or_default().to_string(),
         Err(e) => {
             eprintln!("launch failed: {e}");
-            if let Ok(d) = tools::call(&l, "diagnose", json!({"pack": pack, "profile": profile}), &cx).await {
-                eprintln!("{}", serde_json::to_string_pretty(&d).unwrap_or_default());
+            if let Some(h) = tools::error_hint("launch", &e) {
+                eprintln!("{h}");
             }
             std::process::exit(1);
         }
@@ -201,11 +242,14 @@ async fn dev(pack: &str, profile: &str) {
             }
         }
     });
+    // Not a sleep: that would begin anew with every line of the log.
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             ev = events.recv() => {
                 if let Ok(mcpack_core::events::Event::Log { text, .. }) = ev {
-                    println!("{text}");
+                    show(&text);
                 }
             }
             Some(line) = lines.recv() => {
@@ -217,7 +261,7 @@ async fn dev(pack: &str, profile: &str) {
                     }
                 }
             }
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+            _ = tick.tick() => {
                 if !watch.is_empty() {
                     if let Ok(evs) = l.watch_events(&watch, Some(seen_watch)) {
                         for e in evs {
@@ -245,11 +289,17 @@ async fn dev(pack: &str, profile: &str) {
                         }
                     }
                 }
-                let alive = l.session_status(&current).map(|s| s.running).unwrap_or(false);
-                // A restart briefly has no running session; only give up when nothing runs.
-                if !alive && !l.sessions().iter().any(|s| s.running) {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    if l.sessions().iter().any(|s| s.running) {
+                let own = || l.find_session(std::path::Path::new(pack), profile);
+                if !l.session(&current).is_ok_and(|s| s.running()) {
+                    // A restart briefly has no running session; only give up when none comes.
+                    if own().is_none() {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                    if let Some(s) = own() {
+                        current = s.id.clone();
+                        continue;
+                    }
+                    if l.watch_events(&watch, None).is_ok_and(|e| e.last().is_some_and(|e| e.action == "restarted" && e.seq > seen_watch)) {
                         continue;
                     }
                     eprintln!("[mcpack] game exited");
@@ -262,8 +312,13 @@ async fn dev(pack: &str, profile: &str) {
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                eprintln!("[mcpack] stopping…");
-                let _ = tools::call(&l, "stop", json!({"session": current}), &cx).await;
+                eprintln!("[mcpack] the game saves and closes… (Ctrl+C again ends it at once)");
+                tokio::select! {
+                    _ = tools::call(&l, "stop", json!({"session": current}), &cx) => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = tools::call(&l, "stop", json!({"session": current, "grace_secs": 0}), &cx).await;
+                    }
+                }
                 break;
             }
         }
@@ -375,4 +430,31 @@ async fn serve() -> anyhow::Result<()> {
     drop(tx);
     let _ = writer.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(tool: &str, words: &[&str]) -> Value {
+        parse_args(tool, &words.iter().map(|w| w.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn arguments_keep_what_was_typed() {
+        // Versions look like numbers and are none.
+        assert_eq!(args("pack_init", &["name=2024", "minecraft=1.20", "loader=forge"]), json!({"name": "2024", "minecraft": "1.20", "loader": "forge"}));
+        assert_eq!(args("pack_set", &["path=pack.minecraft", "value=1.20"])["value"], json!("1.20"));
+        assert_eq!(args("pack_set", &["path=x", "value=12"])["value"], json!(12));
+        assert_eq!(args("pack_set", &["path=x", r#"value="2G""#])["value"], json!("2G"));
+        assert_eq!(args("pack_set", &["path=x", "value=[1, 2]"])["value"], json!([1, 2]));
+        assert_eq!(args("launch", &["pack=C:\\packs\\a=b", "wait=true", "timeout_secs=90"]), json!({"pack": "C:\\packs\\a=b", "wait": true, "timeout_secs": 90}));
+        // The way other programs take them.
+        assert_eq!(args("smoke_test", &["--pack", "./x", "--keep-running", "--timeout-secs=5"]), json!({"pack": "./x", "keep_running": true, "timeout_secs": 5}));
+        assert_eq!(args("launch", &[r#"{"pack": "x"}"#]), json!({"pack": "x"}));
+        for bad in [vec!["pack"], vec!["{bad"], vec!["{}", "x"]] {
+            let bad: Vec<String> = bad.into_iter().map(str::to_string).collect();
+            assert!(parse_args("launch", &bad).is_err(), "{bad:?}");
+        }
+    }
 }

@@ -10,6 +10,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -17,12 +18,16 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Finds the running game and calls into it by named (Mojang/MCP) member names, whatever the
@@ -477,39 +482,136 @@ final class Game {
 
     // ------------------------------------------------------------------ threads
 
-    /** Run on the game's client thread and wait for the result. */
-    <T> T onClient(final Callable<T> task) throws Exception {
-        final Object m = requireMc();
-        Executor ex = m instanceof Executor ? (Executor) m : new Executor() {
-            @Override
-            public void execute(Runnable r) {
-                // Pre-1.14 clients: scheduled tasks instead of an executor.
-                callFirst(m, new String[] {"addScheduledTask", "func_152344_a"}, r);
+    /** How long the game may take to get to something, in milliseconds. */
+    static final long PATIENCE = 60000;
+
+    private static final String[] SCHEDULE = {"addScheduledTask", "func_152344_a"};
+
+    /** Threads that hand tasks to the game, one for its client and one for its server. */
+    private final Map<Class<?>, Executor> messengers = new HashMap<Class<?>, Executor>();
+
+    private Executor messenger(final Class<?> owner) {
+        synchronized (messengers) {
+            Executor e = messengers.get(owner);
+            if (e == null) {
+                e = Executors.newSingleThreadExecutor(new ThreadFactory() {
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, "mcpack-agent-tasks");
+                        t.setDaemon(true);
+                        return t;
+                    }
+                });
+                messengers.put(owner, e);
             }
-        };
-        return onThread(ex, task, 60);
+            return e;
+        }
     }
 
-    <T> T onThread(Executor executor, final Callable<T> task, int timeoutSecs) throws Exception {
-        final AtomicReference<T> result = new AtomicReference<T>();
-        final AtomicReference<Throwable> error = new AtomicReference<Throwable>();
-        final CountDownLatch done = new CountDownLatch(1);
-        executor.execute(new Runnable() {
+    /** Runs things on the thread of a client or server, or null if it cannot be asked to. */
+    Executor executor(final Object owner) {
+        if (owner instanceof Executor) return (Executor) owner;
+        // Before 1.14: scheduled tasks instead of an executor.
+        if (!has(owner, SCHEDULE[0], 1) && !has(owner, SCHEDULE[1], 1)) return null;
+        return new Executor() {
             @Override
-            public void run() {
-                try {
-                    result.set(task.call());
-                } catch (Throwable t) {
-                    error.set(t);
-                } finally {
-                    done.countDown();
+            public void execute(final Runnable r) {
+                // The game locks its list of tasks while it works on one, and that can be to open a world.
+                // So adding a task can take as long as that, and somebody waits for a quick answer here.
+                messenger(owner.getClass()).execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            callFirst(owner, SCHEDULE, r);
+                        } catch (RuntimeException e) {
+                            if (r instanceof Task) ((Task<?>) r).failed(e);
+                            else Log.error("the game did not take a task", e);
+                        }
+                    }
+                });
+            }
+        };
+    }
+
+    /**
+     * For a task on the client's thread, before it does something that waits for other threads, such as opening
+     * or leaving a world. Until 1.13 the client holds the lock of its task list during a task, and those threads
+     * wait for that lock as soon as they have a task for the client themselves: the game would stand still for
+     * good. Players never see that, because buttons are no tasks. So the client gets another list, whose lock
+     * is free, and everybody who waits for the old one is let in.
+     */
+    void letOthersIn(Object client) {
+        try {
+            for (Class<?> c = client.getClass(); c != null; c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (f.getType() != Queue.class || Modifier.isStatic(f.getModifiers())) continue;
+                    access(f);
+                    Object tasks = f.get(client);
+                    if (tasks == null || !Thread.holdsLock(tasks)) continue;
+                    f.set(client, new ConcurrentLinkedQueue<Object>((Collection<?>) tasks));
+                    tasks.wait(50);
+                    return;
                 }
             }
-        });
-        if (!done.await(timeoutSecs, TimeUnit.SECONDS)) throw new AgentException("timed out waiting for the game thread");
-        Throwable t = error.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            Log.error("the game keeps the lock of its tasks", e);
+        }
+    }
+
+    /** Something to do on a thread of the game, and what came of it. */
+    private static final class Task<T> implements Runnable {
+        final Callable<T> what;
+        final CountDownLatch done = new CountDownLatch(1);
+        /** Whoever comes first: the game that starts the task, or the caller who gives up on it. */
+        final AtomicBoolean taken = new AtomicBoolean();
+        volatile T result;
+        volatile Throwable error;
+
+        Task(Callable<T> what) {
+            this.what = what;
+        }
+
+        @Override
+        public void run() {
+            // Nobody waits for it any more: it must not come as a surprise a minute later.
+            if (!taken.compareAndSet(false, true)) return;
+            try {
+                result = what.call();
+            } catch (Throwable t) {
+                error = t;
+            } finally {
+                done.countDown();
+            }
+        }
+
+        void failed(Throwable t) {
+            error = t;
+            done.countDown();
+        }
+    }
+
+    /** Run on the game's client thread and wait for the result. */
+    <T> T onClient(Callable<T> task) throws Exception {
+        return onClient(task, PATIENCE);
+    }
+
+    <T> T onClient(Callable<T> task, long timeoutMs) throws Exception {
+        return onThread(executor(requireMc()), task, timeoutMs);
+    }
+
+    <T> T onThread(Executor executor, Callable<T> what, long timeoutMs) throws Exception {
+        Task<T> task = new Task<T>(what);
+        executor.execute(task);
+        if (!task.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            if (task.taken.compareAndSet(false, true)) throw new AgentException.Busy();
+            // It is being done; a second time would not be faster.
+            if (!task.done.await(timeoutMs, TimeUnit.MILLISECONDS)) throw new AgentException.Unfinished();
+        }
+        Throwable t = task.error;
         if (t instanceof Exception) throw (Exception) t;
         if (t instanceof Error) throw (Error) t;
-        return result.get();
+        return task.result;
     }
 }

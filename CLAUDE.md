@@ -16,6 +16,10 @@ desktop UI (`app/`, Tauri 2 + React; its `src-tauri` is a standalone crate).
   has labels and colours for them in `api/insight.ts` and `graph/colors.ts`.
 - Runtime diagnostics: the agent (`Recorder`, `Sampler`, `Memory`) only writes raw stacks and numbers; `core/src/runtime/` does all
   attribution (`blame`), findings and leak comparison, so old recordings profit from fixes.
+- App shell: `app/src-tauri/src/bridge.rs` computes the state of every game from what the core reports; events only trigger it.
+- Agent tasks on the client before 1.13 run under the lock of the game's task list: call `Game.letOthersIn` before anything
+  that waits for another thread (opening/leaving worlds), or the game deadlocks.
+- Content files keep their authors' names (`util::safe_filename`): Forge up to 1.12.2 loads core mods in name order.
 - Versions: never edit by hand; `python scripts/version.py bump patch|minor|major|X.Y.Z` updates all
   eight places (both Cargo.toml, package.json, tauri.conf.json, both Cargo.lock). The agent mod is versioned separately.
 - CI: `.github/workflows/build.yml` tests on Linux and Windows; a pushed tag `vX.Y.Z` (must equal the version) also builds the

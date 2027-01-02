@@ -114,7 +114,7 @@ pub fn compare(before: Option<&Histogram>, now: &Histogram, g: &Graph) -> LeakRe
             r.more_instances >= 50 && r.more_instances * 10 >= had && r.more_kb >= 8.0
         })
         .collect();
-    grew.sort_by(|a, b| (Blamer::is_platform(&a.mod_id), b.more_kb).partial_cmp(&(Blamer::is_platform(&b.mod_id), a.more_kb)).expect("no NaN"));
+    grew.sort_by(|a, b| Blamer::is_platform(&a.mod_id).cmp(&Blamer::is_platform(&b.mod_id)).then(b.more_kb.total_cmp(&a.more_kb)));
     grew.truncate(40);
 
     for (names, what) in SINGLE {

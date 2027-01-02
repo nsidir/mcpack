@@ -1,7 +1,8 @@
 // Domain types for the UI. These mirror what mcpack-core exposes through its tools
 // (`mcpack call <tool>` / MCP `tools/call`). Field names follow the backend's JSON.
 
-import type { GraphSource, LeakReport, ModGraph, RuntimeReport, SearchResult, Usage, UsageRow } from "./insight";
+import type { GraphSource, LeakReport, ModGraph, Problem, RuntimeReport, SearchResult, Usage, UsageRow } from "./insight";
+import type { RawLine } from "./log";
 
 export type Loader = "fabric" | "quilt" | "forge" | "neoforge" | "vanilla";
 
@@ -25,7 +26,6 @@ export interface Pack {
   profiles: string[];
   /** pack.lock matches pack.toml? */
   lock: "synced" | "stale";
-  pendingChanges: number;
   /** File watcher (hot reload) active. */
   watch: boolean;
   /** pack.toml `dev.hotswap`: launch with the debug agent so changed mod code can be hot-swapped. */
@@ -34,6 +34,8 @@ export interface Pack {
   restartPolicy?: RestartPolicy;
   /** pack.toml `dev.config_reload`: how config changes reach a running game. */
   configReload?: ConfigReload;
+  /** Why the pack cannot be read (a typing error in pack.toml, its folder is gone). The rest says nothing then. */
+  error?: string;
 }
 
 export type RestartPolicy = "ask" | "auto";
@@ -62,17 +64,44 @@ export type ContentKind = "mod" | "resourcepack" | "shaderpack" | "datapack";
 export type ContentSource = "modrinth" | "curseforge" | "local";
 
 export interface ContentEntry {
+  /** Unique in the pack. */
+  key: string;
   slug: string;
   name: string;
   kind: ContentKind;
   source: ContentSource;
   version: string;
-  side: "client" | "server" | "both";
   /** Pulled in by another entry rather than declared in pack.toml. */
   dependency: boolean;
-  /** Newer compatible version, if any. */
-  update?: string;
+  /** Keys of the entries it needs. */
+  deps?: string[];
+  /** Its author only allows downloads from the project page. */
+  manual?: boolean;
+  /** The pack asks for exactly this version. */
+  pinned?: boolean;
   size: number;
+}
+
+/** What a pack consists of (core `PackInfo`). */
+export interface PackDetails {
+  content: ContentEntry[];
+  /** In MB. `set` is missing when the launcher chooses: `automatic` then. */
+  memory: { set?: number; automatic: number; computer?: number };
+}
+
+/** A newer compatible version of an entry. */
+export interface Update {
+  key: string;
+  name: string;
+  from?: string | null;
+  to?: string | null;
+}
+
+/** A file that only a person can download (core `ManualDownload`). */
+export interface ManualFile {
+  name: string;
+  filename: string;
+  page_url?: string | null;
 }
 
 export interface SearchHit {
@@ -121,7 +150,7 @@ export const PHASES: { id: InstancePhase; label: string }[] = [
   { id: "download", label: "Download" },
   { id: "java", label: "Java" },
   { id: "launch", label: "Start game" },
-  { id: "agent", label: "Agent" },
+  { id: "agent", label: "Load game" },
 ];
 
 export type PackFormat = "mrpack" | "curseforge";
@@ -139,45 +168,84 @@ export interface ExportReport {
 
 export interface ImportResult {
   pack: Pack;
+  mods: number;
+  /** Everything is there: it can be launched. */
+  ready: boolean;
+  /** What to do before that, in order. */
+  todo: string[];
+  manual: ManualFile[];
   warnings: string[];
 }
 
+/** How far a tool call is that takes a while (an import, a repair). */
+export interface Work {
+  tool: string;
+  phase: string;
+  /** 0..1 within the phase, when known. */
+  progress?: number;
+  detail: string;
+}
+
+export interface CheckReport {
+  ok: boolean;
+  problems: Problem[];
+  mods_scanned: number;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  /** What was changed (or could not be) and why. */
+  actions: { kind: string; target: string; reason: string; applied: boolean; error?: string }[];
+  /** What is still wrong. */
+  remaining: Problem[];
+  /** Some of it was done because of the log of a crashed game: only the next game shows whether it helped. */
+  after_crash?: boolean;
+}
+
+export interface RepairReport {
+  /** Nothing was damaged. */
+  ok: boolean;
+  /** Files of the game, its loader and assets that were read, and how many of them were replaced. */
+  checked: number;
+  replaced: number;
+  /** Damaged mods that were replaced. */
+  content: string[];
+  warnings?: string[];
+}
+
 export interface InstanceState {
-  /** "preparing" covers everything from clicking Launch to the title screen; "stopping" is set while a stop is in flight. */
+  /** "preparing" covers everything from clicking Launch to the title screen; "stopping" lasts until the game has saved and closed. */
   status: "stopped" | "preparing" | "running" | "stopping" | "crashed";
   profile: string;
+  session?: string;
   phase?: InstancePhase;
   /** 0..1 within the current phase, when known. */
   progress?: number;
   detail?: string;
+  /** The game shows this instead of its menu, such as an error screen of the mod loader. */
+  problem?: string;
   startedAt?: number;
   pid?: number;
   agentPort?: number;
   /** Set when the session was launched with hot-swap (JVM debug agent port). */
   hotswapPort?: number;
-  exitCode?: number;
+  /** How the last game ended: `with code 1`. */
+  exit?: string;
 }
 
-export type LogLevel = "debug" | "info" | "warn" | "error";
-export interface LogLine {
-  id: number;
-  t: number;
-  level: LogLevel;
-  source: string;
-  text: string;
-}
-
-/** Shape returned by the agent mod's `status` method. */
+/** Shape returned by the agent's `status` method. Much of it is missing while the game cannot answer. */
 export interface AgentStatus {
-  minecraft: string;
-  mods_loaded: number;
-  screen: string | null;
-  screen_title: string | null;
+  minecraft?: string;
+  mods_loaded?: number;
+  screen?: string | null;
+  screen_title?: string | null;
   title_screen: boolean;
   loading: boolean;
+  /** The game has not reacted for this long: it opens a world, or hangs. */
+  busy_ms?: number;
   in_world: boolean;
-  singleplayer: boolean;
-  fps: number;
+  singleplayer?: boolean;
+  fps?: number;
   world_name?: string;
   level_id?: string;
   position?: { x: number; y: number; z: number };
@@ -199,6 +267,8 @@ export interface ActivityEvent {
   durationMs?: number;
   /** Stable code from mcpack-core's Error::code(). */
   errorCode?: string;
+  /** The whole message of a failure. */
+  error?: string;
   params?: unknown;
   result?: unknown;
 }
@@ -208,6 +278,8 @@ export interface GlobalConfig {
   username: string;
   download_concurrency: number;
   java_path: string | null;
+  /** config.toml could not be read, so the defaults are used. */
+  problem?: string;
 }
 
 export interface BackendInfo {
@@ -220,16 +292,28 @@ export interface BackendInfo {
 export type BackendEvent =
   | { type: "packs"; packs: Pack[] }
   | { type: "watch"; packId: string; event: WatchEvent }
-  | { type: "content"; packId: string; content: ContentEntry[] }
+  | { type: "content"; packId: string; details: PackDetails }
   | { type: "instance"; packId: string; state: InstanceState }
-  | { type: "log"; packId: string; lines: LogLine[] }
+  | { type: "work"; packId: string; work: Work | null }
+  | ({ type: "log"; packId: string } & LogPart)
   | { type: "agent"; packId: string; status: AgentStatus | null }
   | { type: "activity"; event: ActivityEvent };
 
+/** Lines of the log of one game. */
+export interface LogPart {
+  session: string;
+  /** When they arrived. */
+  t: number;
+  lines: RawLine[];
+}
+
 export class BackendError extends Error {
   constructor(
+    /** Stable code from mcpack-core's Error::code(). */
     public code: string,
     message: string,
+    /** With code `manual_download`: what has to be downloaded by hand. */
+    public files?: ManualFile[],
   ) {
     super(message);
   }
@@ -242,8 +326,8 @@ export interface Backend {
   createPack(input: { name: string; minecraft: string; loader: Loader }): Promise<Pack>;
   /** Minecraft releases, newest first (with `snapshots`, snapshots too). */
   minecraftVersions(snapshots?: boolean): Promise<string[]>;
-  content(packId: string): Promise<ContentEntry[]>;
-  search(packId: string, query: string, kind: ContentKind): Promise<SearchHit[]>;
+  details(packId: string): Promise<PackDetails>;
+  search(packId: string, query: string, kind: ContentKind, source: ContentSource): Promise<SearchHit[]>;
   /** Add a project, or re-pin one that is already in the pack. Without `version`: latest compatible. */
   addContent(packId: string, item: ContentRef, version?: string): Promise<void>;
   /** Versions compatible with the pack's Minecraft version and loader, newest first. */
@@ -255,16 +339,28 @@ export interface Backend {
   deletePack(packId: string, files: boolean): Promise<void>;
   /** Open a web page in the default browser. */
   openUrl(url: string): Promise<void>;
-  /** Open the pack's instance folder (or the pack folder) in the system file manager. */
-  openFolder(packId: string, profile: string, what: "instance" | "pack"): Promise<void>;
+  /** Open a folder of the pack in the system file manager: the instance, the pack, or the one for files downloaded by hand. */
+  openFolder(packId: string, profile: string, what: "instance" | "pack" | "manual"): Promise<void>;
+  /** Open the launcher's own folder. */
+  openHome(): Promise<void>;
   removeContent(packId: string, slug: string): Promise<void>;
-  updateContent(packId: string, slug: string): Promise<void>;
+  /** Entries with newer compatible versions. Changes nothing. */
+  checkUpdates(packId: string): Promise<Update[]>;
+  updateContent(packId: string, slugs: string[]): Promise<void>;
   resolve(packId: string): Promise<void>;
+  /** Memory for the game in MB; null = the launcher chooses. */
+  setMemory(packId: string, mb: number | null): Promise<void>;
+  /** Look for missing or conflicting mods without starting the game. */
+  check(packId: string, profile: string): Promise<CheckReport>;
+  /** The same, and fix what can be fixed. */
+  doctor(packId: string, profile: string): Promise<DoctorReport>;
+  /** Read all files again and replace damaged ones. */
+  repair(packId: string, profile: string): Promise<RepairReport>;
   setWatch(packId: string, on: boolean, profile?: string): Promise<void>;
   /** Change a pack.toml `[dev]` setting. */
   setDev(packId: string, setting: DevSetting): Promise<void>;
-  /** Restart the running game with re-synced files, rejoining the current world. */
-  restart(packId: string, profile: string): Promise<void>;
+  /** Restart the running game with re-synced files, rejoining the current world. Returns what there is to note about the launch. */
+  restart(packId: string, profile: string): Promise<string[]>;
   /** Ask for a modpack archive to import. null = cancelled. */
   pickImportFile(): Promise<string | null>;
   importPack(file: string): Promise<ImportResult>;
@@ -273,13 +369,20 @@ export interface Backend {
   exportPack(packId: string, profile: string, format: PackFormat, out: string): Promise<ExportReport>;
   /** Current state of every pack that has (or had) a session — includes games started by other processes. */
   instances(): Promise<Record<string, InstanceState>>;
-  launch(packId: string, profile: string): Promise<void>;
-  stop(packId: string): Promise<void>;
-  /** Call the in-game agent (status, command, screenshot, create_world, ...). */
+  /** Returns what there is to note about the launch. `allowMissing`: start without files that only a person can download. */
+  launch(packId: string, profile: string, allowMissing?: boolean): Promise<string[]>;
+  /** Let the game save and close, or cancel a launch. `now` ends it at once: progress since the last save is lost. */
+  stop(packId: string, now?: boolean): Promise<void>;
+  /** The end of the log of the last game. */
+  lastLog(packId: string): Promise<LogPart | null>;
+  /** A picture of the running game; `image` as a data: URL. */
+  screenshot(packId: string): Promise<{ path: string; image?: string }>;
+  /** Call the in-game agent (status, command, create_world, ...). */
   agent<T = unknown>(packId: string, method: string, params?: Record<string, unknown>): Promise<T>;
   activity(): Promise<ActivityEvent[]>;
   getConfig(): Promise<GlobalConfig>;
-  saveConfig(cfg: GlobalConfig): Promise<void>;
+  /** Change some settings. */
+  saveConfig(patch: Partial<GlobalConfig>): Promise<void>;
   /** How the mods of a pack (or any instance folder / zip) relate. */
   graph(source: GraphSource, refresh?: boolean): Promise<ModGraph>;
   /** One mod: who uses it and how, what it uses, what would break without it. */
@@ -301,5 +404,6 @@ export interface Backend {
   pickInstance(kind: "folder" | "archive"): Promise<string | null>;
   /** Ask where to save a file. null = cancelled. */
   pickSave(title: string, defaultName: string, ext: string, label: string): Promise<string | null>;
-  subscribe(fn: (e: BackendEvent) => void): () => void;
+  /** Resolves once events arrive. */
+  subscribe(fn: (e: BackendEvent) => void): Promise<void>;
 }

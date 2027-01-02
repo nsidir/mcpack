@@ -13,9 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.Executor;
 
 /**
  * Agent methods for Forge on Minecraft 1.7.10 – 1.12.2, written with MCP names (the launcher's
@@ -23,9 +21,11 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 final class Legacy {
     private final Game g;
+    private final State state;
 
-    Legacy(Game g) {
+    Legacy(Game g, State state) {
         this.g = g;
+        this.state = state;
     }
 
     Object dispatch(String method, final Map<String, Object> p) throws Exception {
@@ -91,37 +91,17 @@ final class Legacy {
     }
 
     private void schedule(Runnable r) {
-        g.callFirst(g.requireMc(), new String[] {"addScheduledTask", "func_152344_a"}, r);
+        g.executor(g.requireMc()).execute(r);
     }
 
     /** Run on a legacy game thread (client or integrated server) and wait. */
-    private <T> T on(Object threadOwner, final Callable<T> task) throws Exception {
-        if (!g.has(threadOwner, "addScheduledTask", 1) && !g.has(threadOwner, "func_152344_a", 1)) {
-            // 1.7.x servers have no task queue; RCON runs commands on its own thread the same way.
-            synchronized (threadOwner) {
-                return task.call();
-            }
+    private <T> T on(Object threadOwner, Callable<T> task) throws Exception {
+        Executor ex = g.executor(threadOwner);
+        if (ex != null) return g.onThread(ex, task, Game.PATIENCE);
+        // 1.7.x servers have no task queue; RCON runs commands on its own thread the same way.
+        synchronized (threadOwner) {
+            return task.call();
         }
-        final AtomicReference<T> result = new AtomicReference<T>();
-        final AtomicReference<Throwable> error = new AtomicReference<Throwable>();
-        final CountDownLatch done = new CountDownLatch(1);
-        g.callFirst(threadOwner, new String[] {"addScheduledTask", "func_152344_a"}, new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    result.set(task.call());
-                } catch (Throwable t) {
-                    error.set(t);
-                } finally {
-                    done.countDown();
-                }
-            }
-        });
-        if (!done.await(60, TimeUnit.SECONDS)) throw new AgentException("timed out waiting for the game thread");
-        Throwable t = error.get();
-        if (t instanceof Exception) throw (Exception) t;
-        if (t instanceof Error) throw (Error) t;
-        return result.get();
     }
 
     private static boolean isLoadingScreen(String name) {
@@ -133,23 +113,10 @@ final class Legacy {
     // ------------------------------------------------------------------ status
 
     private Map<String, Object> status() throws Exception {
-        if (g.mc() == null) {
-            Map<String, Object> o = new LinkedHashMap<String, Object>();
-            o.put("minecraft", System.getProperty("mcpack.agent.mc"));
-            o.put("loader", Handlers.loaderName());
-            o.put("loading", true);
-            o.put("title_screen", false);
-            o.put("in_world", false);
-            o.put("starting", true);
-            return o;
-        }
-        final Object mc = g.requireMc();
-        return on(mc, new Callable<Map<String, Object>>() {
+        return state.get(new State.Look() {
             @Override
-            public Map<String, Object> call() {
-                Map<String, Object> o = new LinkedHashMap<String, Object>();
-                o.put("minecraft", System.getProperty("mcpack.agent.mc"));
-                o.put("loader", Handlers.loaderName());
+            public void at(Map<String, Object> o) {
+                Object mc = g.requireMc();
                 o.put("mods_loaded", modCount());
                 Object screen = g.get(mc, "currentScreen");
                 String screenName = screen == null ? null : screen.getClass().getName();
@@ -187,7 +154,6 @@ final class Legacy {
                     }
                     o.put("health", g.call(player, "getHealth"));
                 }
-                return o;
             }
         });
     }
@@ -317,6 +283,7 @@ final class Legacy {
                     g.call(repo, "setRepositories", chosen);
                     g.call(settings, "saveOptions");
                 }
+                g.letOthersIn(mc);
                 g.call(mc, "refreshResources");
                 List<String> out = new ArrayList<String>();
                 for (String n : names) out.add("file/" + n);
@@ -372,14 +339,16 @@ final class Legacy {
 
     private Map<String, Object> joinWorld(final String levelId) {
         final Object mc = g.requireMc();
+        state.joining();
         schedule(new Runnable() {
             @Override
             public void run() {
                 try {
+                    g.letOthersIn(mc);
                     g.call(mc, "displayGuiScreen", (Object) null);
                     g.call(mc, "launchIntegratedServer", levelId, levelId, null);
                 } catch (Throwable t) {
-                    Log.error("join_world " + levelId + " failed", t);
+                    state.joinFailed(levelId, t);
                 }
             }
         });
@@ -392,6 +361,7 @@ final class Legacy {
             @Override
             public void run() {
                 try {
+                    g.letOthersIn(mc);
                     Object world = world(mc);
                     if (world != null) g.call(world, "sendQuittingDisconnectingPacket");
                     g.call(mc, "loadWorld", (Object) null);

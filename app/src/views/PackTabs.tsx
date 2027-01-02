@@ -1,8 +1,8 @@
 import { ArrowDownToLine, Bot, Boxes, Camera, ChevronDown, CircleArrowUp, Copy, ExternalLink, Globe, LoaderCircle, LogOut, Play, Plus, RefreshCw, Search, SquareTerminal, Trash2 } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { backend, type ContentKind, type Pack } from "../api";
+import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { backend, type ContentKind, type LogLine, type Pack } from "../api";
 import { Badge, Button, copy, Empty, fmt, IconButton, Segmented } from "../components/ui";
-import { agentAction, isActive, launch, openUrl, pageUrl, useStore } from "../store";
+import { agentAction, checkUpdates, isActive, launch, openUrl, pageUrl, plural, useStore } from "../store";
 
 // ------------------------------------------------------------------ content
 
@@ -11,6 +11,7 @@ const KIND_LABEL: Record<ContentKind, string> = { mod: "Mod", resourcepack: "Res
 
 export function ContentTab({ pack }: { pack: Pack }) {
   const content = useStore((s) => s.content[pack.id]);
+  const newer = useStore((s) => s.updates[pack.id]);
   const { open, run, pickVersion } = useStore.getState();
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<KindFilter>("all");
@@ -20,13 +21,20 @@ export function ContentTab({ pack }: { pack: Pack }) {
     const q = query.trim().toLowerCase();
     return (content ?? [])
       .filter((c) => kind === "all" || c.kind === kind)
-      .filter((c) => !q || c.name.toLowerCase().includes(q) || c.slug.includes(q))
+      .filter((c) => !q || c.name.toLowerCase().includes(q) || c.slug.toLowerCase().includes(q))
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [content, query, kind]);
+  // Who needs what, to say why a dependency is there.
+  const neededBy = useMemo(() => {
+    const by = new Map<string, string[]>();
+    for (const c of content ?? []) for (const d of c.deps ?? []) by.set(d, [...(by.get(d) ?? []), c.name]);
+    return by;
+  }, [content]);
 
-  const updates = (content ?? []).filter((c) => c.update);
-  const act = async (slug: string, p: Promise<unknown>, ok: string) => {
-    setBusy(slug);
+  const outdated = (content ?? []).filter((c) => newer?.[c.key]).map((c) => c.key);
+  /** `what` is the key of an entry, or "check" or "update" for all of them. */
+  const act = async (what: string, p: Promise<unknown>, ok?: string) => {
+    setBusy(what);
     await run(p, ok);
     setBusy(null);
   };
@@ -51,18 +59,18 @@ export function ContentTab({ pack }: { pack: Pack }) {
           ]}
         />
         <span className="grow" />
-        {updates.length > 0 && (
-          <Button
-            disabled={busy !== null}
-            onClick={async () => {
-              setBusy("*");
-              for (const u of updates) await run(backend.updateContent(pack.id, u.slug));
-              setBusy(null);
-            }}
-          >
-            <CircleArrowUp size={14} />
-            Update {updates.length}
+        {outdated.length > 0 ? (
+          <Button disabled={busy !== null} onClick={() => void act("update", backend.updateContent(pack.id, outdated), `Updated ${plural(outdated.length, "entry")}`)}>
+            {busy === "update" ? <LoaderCircle size={14} className="spin" /> : <CircleArrowUp size={14} />}
+            Update {outdated.length}
           </Button>
+        ) : (
+          !!content?.length && (
+            <Button disabled={busy !== null} onClick={() => void act("check", checkUpdates(pack))}>
+              {busy === "check" ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
+              {busy === "check" ? "Looking…" : "Check for updates"}
+            </Button>
+          )
         )}
         <Button variant="primary" onClick={() => open("add-content")}>
           <Plus size={14} />
@@ -89,13 +97,14 @@ export function ContentTab({ pack }: { pack: Pack }) {
             <span />
           </div>
           {rows.map((c) => (
-            <div key={c.slug} className="trow content-grid" role="row">
+            <div key={c.key} className="trow content-grid" role="row">
               <div className="row" role="cell" style={{ minWidth: 0 }}>
                 <span className="avatar">{c.name[0]}</span>
                 <span className="truncate" style={{ fontWeight: 500 }}>
                   {c.name}
                 </span>
-                {c.dependency && <Badge>dependency</Badge>}
+                {c.dependency && <Badge title={`Needed by ${neededBy.get(c.key)?.join(", ") ?? "other content"}`}>dependency</Badge>}
+                {c.manual && <Badge title="Its author only allows downloads from the project page">by hand</Badge>}
               </div>
               <span className="muted" role="cell">
                 {KIND_LABEL[c.kind]}
@@ -104,20 +113,20 @@ export function ContentTab({ pack }: { pack: Pack }) {
                 {c.source === "local" ? (
                   <span className="mono muted truncate">{c.version}</span>
                 ) : (
-                  <button type="button" className="version-btn" title="Choose a version" disabled={busy !== null} onClick={() => pickVersion(c)}>
+                  <button type="button" className="version-btn" title={c.pinned ? "Stays at this version. Click to choose another" : "Choose a version"} disabled={busy !== null} onClick={() => pickVersion(c)}>
                     <span className="mono truncate">{c.version}</span>
                     <ChevronDown size={12} />
                   </button>
                 )}
-                {c.update && (
+                {newer?.[c.key] && (
                   <button
                     type="button"
                     className="update-pill"
                     disabled={busy !== null}
-                    title={`Update to ${c.update}`}
-                    onClick={() => void act(c.slug, backend.updateContent(pack.id, c.slug), `Updated ${c.name}`)}
+                    title={`Update to ${newer[c.key]}`}
+                    onClick={() => void act(c.key, backend.updateContent(pack.id, [c.key]), `Updated ${c.name}`)}
                   >
-                    {busy === c.slug ? <LoaderCircle size={11} className="spin" /> : "→"} {c.update}
+                    {busy === c.key ? <LoaderCircle size={11} className="spin" /> : "→"} {newer[c.key]}
                   </button>
                 )}
               </div>
@@ -136,9 +145,9 @@ export function ContentTab({ pack }: { pack: Pack }) {
                 <IconButton
                   size="sm"
                   variant="danger"
-                  label={`Remove ${c.name}`}
-                  disabled={busy !== null}
-                  onClick={() => void act(c.slug, backend.removeContent(pack.id, c.slug), `Removed ${c.name}`)}
+                  label={c.dependency ? `${c.name} is needed by ${neededBy.get(c.key)?.join(", ") ?? "other content"}` : `Remove ${c.name}`}
+                  disabled={busy !== null || c.dependency}
+                  onClick={() => void act(c.key, backend.removeContent(pack.id, c.key), `Removed ${c.name}`)}
                 >
                   <Trash2 size={13} />
                 </IconButton>
@@ -155,16 +164,36 @@ export function ContentTab({ pack }: { pack: Pack }) {
 
 type LevelFilter = "all" | "warn" | "error";
 
+const Line = memo(function Line({ l }: { l: LogLine }) {
+  return (
+    <div className={`logline ${l.level}`}>
+      <time>{l.time}</time>
+      <span className={`src ${l.source === "mcpack" ? "own" : ""}`} title={l.source}>
+        {l.source}
+      </span>
+      <span className="txt">{l.text}</span>
+    </div>
+  );
+});
+
 export function ConsoleTab({ pack }: { pack: Pack }) {
-  const logs = useStore((s) => s.logs[pack.id]);
-  const { clearLogs, toast } = useStore.getState();
+  const log = useStore((s) => s.logs[pack.id]);
+  const session = useStore((s) => s.instances[pack.id]?.session);
+  const { clearLogs, loadLog, toast } = useStore.getState();
   const [level, setLevel] = useState<LevelFilter>("all");
   const [query, setQuery] = useState("");
   const [follow, setFollow] = useState(true);
   const ref = useRef<HTMLDivElement>(null);
+  const logs = log?.lines;
+
+  // The console was not open while the last game ran, or the launcher was not.
+  const missing = !log || (!!session && log.session !== session);
+  useEffect(() => {
+    if (missing) void loadLog(pack.id);
+  }, [pack.id, missing, session]);
 
   const lines = useMemo(() => {
-    const q = query.toLowerCase();
+    const q = query.trim().toLowerCase();
     return (logs ?? []).filter(
       (l) => (level === "all" || l.level === "error" || (level === "warn" && l.level === "warn")) && (!q || l.text.toLowerCase().includes(q) || l.source.toLowerCase().includes(q)),
     );
@@ -193,7 +222,7 @@ export function ConsoleTab({ pack }: { pack: Pack }) {
         />
         <span className="grow" />
         <span className="faint" style={{ fontSize: 12, fontVariantNumeric: "tabular-nums" }}>
-          {lines.length} lines
+          {plural(lines.length, "line")}
         </span>
         <IconButton label={follow ? "Following output" : "Follow output"} aria-pressed={follow} style={follow ? { color: "var(--accent)" } : undefined} onClick={() => setFollow(!follow)}>
           <ArrowDownToLine size={14} />
@@ -202,8 +231,8 @@ export function ConsoleTab({ pack }: { pack: Pack }) {
           label="Copy output"
           disabled={!lines.length}
           onClick={async () => {
-            const ok = await copy(lines.map((l) => `[${fmt.clock(l.t)}] [${l.source}/${l.level.toUpperCase()}] ${l.text}`).join("\n"));
-            toast(ok ? "ok" : "error", ok ? `Copied ${lines.length} lines` : "Couldn't access the clipboard");
+            const ok = await copy(lines.map((l) => l.raw).join("\n"));
+            toast(ok ? "ok" : "error", ok ? `Copied ${plural(lines.length, "line")}` : "Couldn't access the clipboard");
           }}
         >
           <Copy size={14} />
@@ -213,8 +242,8 @@ export function ConsoleTab({ pack }: { pack: Pack }) {
         </IconButton>
       </div>
       {!logs?.length ? (
-        <Empty icon={<SquareTerminal size={28} strokeWidth={1.5} />} title="No output yet">
-          Launcher and game logs stream here while a session is running.
+        <Empty icon={<SquareTerminal size={28} strokeWidth={1.5} />} title={log ? "Cleared" : "No output yet"}>
+          {log ? "New lines show up here as the game writes them." : "What the game writes while it runs shows up here."}
         </Empty>
       ) : (
         <div
@@ -229,11 +258,7 @@ export function ConsoleTab({ pack }: { pack: Pack }) {
           }}
         >
           {lines.map((l) => (
-            <div key={l.id} className={`logline ${l.level}`}>
-              <time>{fmt.clock(l.t)}</time>
-              <span className={`src ${l.source.startsWith("mcpack") ? "own" : ""}`}>{l.source}</span>
-              <span className="txt">{l.text}</span>
-            </div>
+            <Line key={l.id} l={l} />
           ))}
         </div>
       )}
@@ -269,14 +294,15 @@ export function AgentTab({ pack }: { pack: Pack }) {
 
   if (!agent) {
     const starting = instance?.status === "preparing";
+    const closing = instance?.status === "stopping";
     return (
       <div className="page-body flush">
         <Empty
           icon={<Bot size={28} strokeWidth={1.5} />}
-          title={starting ? "Waiting for the game" : isActive(instance) ? "Agent not connected" : "Agent offline"}
+          title={starting ? "Waiting for the game" : closing ? "The game is closing" : isActive(instance) ? "Agent not connected" : "Agent offline"}
           action={
             isActive(instance) ? undefined : (
-              <Button variant="primary" onClick={() => launch(pack)}>
+              <Button variant="primary" onClick={() => void launch(pack)}>
                 <Play size={13} fill="currentColor" />
                 Launch
               </Button>
@@ -284,9 +310,11 @@ export function AgentTab({ pack }: { pack: Pack }) {
           }
         >
           {starting
-            ? "The agent connects as soon as Minecraft finishes loading."
-            : isActive(instance)
-              ? "The game is running, but its agent isn't answering."
+            ? "The agent connects as soon as Minecraft has started."
+            : closing
+              ? "It saves the world first."
+              : isActive(instance)
+              ? "The game is running, but the agent inside it does not answer. It may be busy, or not work with this version of Minecraft."
               : "The in-game agent runs commands, creates worlds, reloads packs and takes screenshots. It starts with the game."}
         </Empty>
       </div>
@@ -300,7 +328,7 @@ export function AgentTab({ pack }: { pack: Pack }) {
   };
   const ico = (key: string, icon: ReactNode) => (busy === key ? <LoaderCircle size={14} className="spin" /> : icon);
   const history = (repl ?? []).map((r) => r.command);
-  const where = agent.loading ? "Loading" : agent.in_world ? (agent.world_name ?? "World") : (agent.screen_title ?? "Menu");
+  const where = agent.busy_ms && agent.busy_ms > 3000 ? `Busy for ${fmt.uptime(agent.busy_ms)}` : agent.loading ? "Loading" : agent.in_world ? (agent.world_name ?? "World") : agent.screen_title || "Menu";
 
   return (
     <div className="page-body">
@@ -313,30 +341,31 @@ export function AgentTab({ pack }: { pack: Pack }) {
               <Stat label="Position">
                 {agent.position ? `${agent.position.x.toFixed(0)}, ${agent.position.y.toFixed(0)}, ${agent.position.z.toFixed(0)}` : "—"}
               </Stat>
-              <Stat label="Health">{agent.health != null ? `${agent.health} / 20` : "—"}</Stat>
-              <Stat label="FPS">{agent.fps}</Stat>
-              <Stat label="Mods loaded">{agent.mods_loaded}</Stat>
-              <Stat label="Minecraft">{agent.minecraft}</Stat>
+              <Stat label="Health">{agent.health != null ? `${+agent.health.toFixed(1)} / 20` : "—"}</Stat>
+              <Stat label="FPS">{agent.fps ?? "—"}</Stat>
+              <Stat label="Mods loaded">{agent.mods_loaded ?? "—"}</Stat>
+              <Stat label="Minecraft">{agent.minecraft ?? pack.minecraft}</Stat>
               <Stat label="Agent port">{instance?.agentPort ?? "—"}</Stat>
             </dl>
           </section>
 
           <div className="actions-row">
             {agent.in_world ? (
-              <Button disabled={busy !== null} onClick={() => void doing("leave", agentAction(pack, "leave_world"))}>
+              <Button disabled={busy !== null || agent.loading} onClick={() => void doing("leave", agentAction(pack, "leave_world"))}>
                 {ico("leave", <LogOut size={14} />)}
                 Leave world
               </Button>
             ) : (
               <Button
                 disabled={busy !== null || agent.loading}
+                title="A flat creative world named mcpack-test; it is made the first time"
                 onClick={() => void doing("world", agentAction(pack, "create_world", { level_id: "mcpack-test", flat: true, game_mode: "creative" }))}
               >
                 {ico("world", <Globe size={14} />)}
-                Create test world
+                {busy === "world" ? "Opening the world…" : "Open test world"}
               </Button>
             )}
-            <Button disabled={busy !== null} onClick={() => void doing("res", agentAction(pack, "reload_resources", {}, "Resources reloaded"))}>
+            <Button disabled={busy !== null || agent.loading} onClick={() => void doing("res", agentAction(pack, "reload_resources", {}, "Resources reloaded"))}>
               {ico("res", <RefreshCw size={14} />)}
               Reload resources
             </Button>
@@ -403,7 +432,7 @@ export function AgentTab({ pack }: { pack: Pack }) {
             <div className="grow">
               <div className="label">{shot ? `Captured ${fmt.clock(shot.t)}` : "No screenshot yet"}</div>
               <div className={`desc truncate ${shot ? "mono selectable" : ""}`} title={shot?.path}>
-                {shot ? shot.path.split("\\").slice(-2).join("\\") : "See what the game is showing."}
+                {shot ? shot.path.split(/[\\/]/).slice(-2).join("/") : "See what the game is showing."}
               </div>
             </div>
             <Button disabled={busy !== null} onClick={() => void doing("shot", screenshot(pack.id))}>

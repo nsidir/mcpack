@@ -38,7 +38,15 @@ final class Server implements Runnable {
             ss = new ServerSocket(port, 16, InetAddress.getByAddress(new byte[] {127, 0, 0, 1}));
             Log.info("listening on 127.0.0.1:" + port);
             while (!Thread.currentThread().isInterrupted()) {
-                final Socket s = ss.accept();
+                final Socket s;
+                try {
+                    s = ss.accept();
+                } catch (IOException e) {
+                    // Too many open files, for one: that passes.
+                    if (ss.isClosed()) throw e;
+                    Thread.sleep(500);
+                    continue;
+                }
                 Thread t = new Thread(new Runnable() {
                     @Override
                     public void run() {
@@ -48,6 +56,7 @@ final class Server implements Runnable {
                 t.setDaemon(true);
                 t.start();
             }
+        } catch (InterruptedException ignored) {
         } catch (IOException e) {
             Log.error("server failed", e);
         } finally {

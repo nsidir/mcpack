@@ -69,13 +69,30 @@ pub struct Arguments {
     pub game: Vec<Arg>,
     #[serde(default)]
     pub jvm: Vec<Arg>,
+    /// For players who did not choose Java arguments of their own (26.1 and newer).
+    #[serde(default, rename = "default-user-jvm", skip_serializing_if = "Vec::is_empty")]
+    pub default_user_jvm: Vec<Arg>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Arg {
     Plain(String),
-    Ruled { rules: Vec<Rule>, value: ArgValue },
+    Ruled {
+        #[serde(default)]
+        rules: Vec<Rule>,
+        value: ArgValue,
+    },
+}
+
+impl Arg {
+    pub fn values(&self) -> Vec<String> {
+        match self {
+            Arg::Plain(s) => vec![s.clone()],
+            Arg::Ruled { value: ArgValue::One(s), .. } => vec![s.clone()],
+            Arg::Ruled { value: ArgValue::Many(v), .. } => v.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,15 +100,6 @@ pub enum Arg {
 pub enum ArgValue {
     One(String),
     Many(Vec<String>),
-}
-
-impl ArgValue {
-    pub fn values(&self) -> Vec<String> {
-        match self {
-            ArgValue::One(s) => vec![s.clone()],
-            ArgValue::Many(v) => v.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +119,26 @@ pub struct OsRule {
     pub arch: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
+    #[serde(default, rename = "versionRange", skip_serializing_if = "Option::is_none")]
+    pub version_range: Option<VersionRange>,
+}
+
+/// From `min` on, up to but without `max`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionRange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<String>,
+}
+
+impl VersionRange {
+    /// An unknown version counts as a new one.
+    fn contains(&self, version: Option<&str>) -> bool {
+        let parts = |v: &str| -> Vec<u32> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+        let Some(v) = version.map(parts) else { return self.max.is_none() };
+        self.min.as_deref().is_none_or(|m| v >= parts(m)) && self.max.as_deref().is_none_or(|m| v < parts(m))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -225,11 +253,14 @@ impl Rule {
             }
             if let Some(ver) = &os.version {
                 // Only matters for ancient OS X / Windows 10 tricks; best-effort.
-                if let (Ok(re), Some(v)) = (Regex::new(ver), os_version()) {
+                if let (Ok(re), Some(v)) = (Regex::new(ver), crate::process::os_version()) {
                     if !re.is_match(&v) {
                         return false;
                     }
                 }
+            }
+            if os.version_range.as_ref().is_some_and(|r| !r.contains(crate::process::os_version().as_deref())) {
+                return false;
             }
         }
         if let Some(fs) = &self.features {
@@ -243,19 +274,10 @@ impl Rule {
     }
 }
 
-fn os_version() -> Option<String> {
-    if cfg!(windows) {
-        Some("10.0".into())
-    } else {
-        None
-    }
-}
-
 /// Mojang rule semantics: start disallowed, last matching rule wins. No rules = allowed.
 pub fn rules_allow(rules: Option<&[Rule]>, p: &Platform, features: &Features) -> bool {
     let rules = match rules {
-        None => return true,
-        Some(r) if r.is_empty() => return true,
+        None | Some([]) => return true,
         Some(r) => r,
     };
     let mut allowed = false;
@@ -389,6 +411,9 @@ pub fn merge_versions(parent: &VersionJson, child: &VersionJson) -> VersionJson 
             if let Some(c) = c {
                 a.game.extend(c.game.iter().cloned());
                 a.jvm.extend(c.jvm.iter().cloned());
+                if !c.default_user_jvm.is_empty() {
+                    a.default_user_jvm = c.default_user_jvm.clone();
+                }
             }
             Some(a)
         }
@@ -418,7 +443,7 @@ mod tests {
         let f = Features::default();
         let only_osx = vec![Rule {
             action: "allow".into(),
-            os: Some(OsRule { name: Some("osx".into()), arch: None, version: None }),
+            os: Some(OsRule { name: Some("osx".into()), arch: None, version: None, version_range: None }),
             features: None,
         }];
         assert!(!rules_allow(Some(&only_osx), &p, &f));
@@ -426,7 +451,7 @@ mod tests {
             Rule { action: "allow".into(), os: None, features: None },
             Rule {
                 action: "disallow".into(),
-                os: Some(OsRule { name: Some("osx".into()), arch: None, version: None }),
+                os: Some(OsRule { name: Some("osx".into()), arch: None, version: None, version_range: None }),
                 features: None,
             },
         ];

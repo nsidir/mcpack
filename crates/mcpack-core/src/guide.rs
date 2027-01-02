@@ -15,7 +15,7 @@ pub const GROUPS: &[(&str, &str, &[&str])] = &[
     ("packs", "Packs", &["pack_list", "pack_init", "pack_show", "pack_delete", "pack_forget", "open_folder", "import_pack", "export_pack"]),
     ("settings", "Pack settings", &["pack_get", "pack_set", "pack_unset", "profile_show", "config_get", "config_set"]),
     ("content", "Mods and content", &["search_mods", "mod_versions", "pack_add", "pack_remove", "update", "check_updates", "resolve"]),
-    ("check", "Check and repair", &["check", "doctor", "diagnose", "sync", "install"]),
+    ("check", "Check and repair", &["check", "doctor", "diagnose", "repair", "sync", "install"]),
     ("insight", "Mod graph and runtime diagnostics", &["mod_graph", "mod_usage", "runtime_report", "runtime_sample", "memory_check"]),
     ("run", "Run the game", &["launch", "stop", "restart", "sessions", "session_status", "wait_ready", "logs", "smoke_test"]),
     ("game", "In-game (needs the agent)", &["world_enter", "world_leave", "game_command", "screenshot", "reload", "agent_call"]),
@@ -55,9 +55,10 @@ const TOPICS: &[(&str, &str)] = &[
         "Common workflows (call the tools in this order):
 - Orient: overview — packs, running games, watches, pending restarts, recent errors and suggested next calls.
 - New pack: pack_init name=… minecraft=1.21.1 [loader=fabric|quilt|forge|neoforge|vanilla] → search_mods query=… pack=… → pack_add pack=… id=<slug> (dependencies are added automatically) → check pack=… → smoke_test pack=… profile=test.
-- Import/share: import_pack file=x.mrpack|x.zip → … ; export_pack pack=… format=mrpack|curseforge out=….
-- Play/test: launch pack=… [profile] [world=<level id>] (wait=true waits for the title screen) → session_status / logs tail=50 → stop.
-- Something broke: diagnose pack=… (log + crash report → problems with fixes) → doctor pack=… (applies fixes, smoke=true also launches) → check pack=….
+- Import/share: import_pack file=x.mrpack|x.zip → look at `ready`, `todo` and `warnings` of the result → launch; export_pack pack=… format=mrpack|curseforge out=….
+- Files that authors only offer on their website (error manual_download): the error lists names and pages; a person downloads them into the Downloads folder or <pack>/manual (mcpack recognizes them by their hash), then launch again. allow_missing=true starts without them.
+- Play/test: launch pack=… [profile] [world=<level id>] (wait=true waits for the title screen) → session_status / logs tail=50 → stop (the game saves and closes itself, which can take a minute in a big world; a launch that still downloads is cancelled).
+- Something broke: diagnose pack=… (log + crash report → problems with fixes) → doctor pack=… (applies fixes, also for the last crash; smoke=true launches the game as well) → check pack=…. repair pack=… replaces damaged files (corrupt jar, broken Java).
 - Is a mod needed / who uses it: mod_usage pack=… (all mods) or mod=<id>; mod_graph for the whole picture. See help topic=insight.
 - Lag, slow start, memory: play (launch), then runtime_report pack=…; while it lags runtime_sample; memory_check twice. See help topic=insight.
 - Change a setting: help topic=pack-settings, then pack_set pack=… path=jvm.memory value=\"6G\".
@@ -69,7 +70,7 @@ const TOPICS: &[(&str, &str)] = &[
         "pack-settings",
         "pack_set / pack_get / pack_unset paths into pack.toml (comments are kept; invalid results are rejected):
 - pack.name, pack.minecraft, pack.loader.kind (fabric|quilt|forge|neoforge|vanilla), pack.loader.version (\"latest\" = recommended/stable, or exact)
-- jvm.memory (\"4G\"), jvm.min_memory, jvm.args ([..]), jvm.game_args, jvm.java (path to a Java), jvm.width, jvm.height
+- jvm.memory (\"4G\"; without it mcpack chooses by the number of mods and the computer's memory), jvm.min_memory, jvm.args ([..]), jvm.game_args, jvm.java (path to a Java), jvm.width, jvm.height
 - options.<key> — options.txt, e.g. options.renderDistance = 12, options.guiScale
 - config.\"<file>\".<key> — patch a mod config (json/toml/properties/txt), e.g. config.\"config/sodium-options.json\".\"quality.weather_quality\" = \"FAST\"
 - mods — prefer pack_add/pack_remove; mods[0].version pins an entry
@@ -100,7 +101,7 @@ Runtime (needs a game launched by mcpack with the agent, the default):
     ),
     (
         "testing",
-        "smoke_test pack=… [profile=test] [timeout_secs] [world={\"name\":\"test\",\"flat\":true}] [commands=[\"time set day\"]] [screenshot=true] launches, waits for the title screen (optionally enters a world, runs commands, takes a screenshot), stops, and returns pass/fail with a diagnosis on failure. keep_running=true leaves the game up for more calls. For a running game: wait_ready, session_status (agent: title_screen, in_world, fps…), logs grep=… tail=…, screenshot. Use a `test` profile (pack_init creates one) with low render distance for speed.",
+        "smoke_test pack=… [profile=test] [timeout_secs] [world={\"name\":\"test\",\"flat\":true}] [commands=[\"time set day\"]] [screenshot=true] launches, waits for the title screen (optionally enters a world, runs commands, takes a screenshot), stops, and returns `passed` and `outcome` (passed | launch_failed | load_failed: an error screen instead of the title screen | crashed | timeout | world_failed) with a diagnosis on failure. keep_running=true leaves the game up for more calls. For a running game: wait_ready, session_status (agent: title_screen, in_world, fps…), logs grep=… tail=…, screenshot. Use a `test` profile (pack_init creates one) with low render distance for speed.",
     ),
     (
         "errors",
@@ -109,8 +110,11 @@ Runtime (needs a game launched by mcpack with the agent, the default):
 - invalid: bad arguments — help tool=<name>.
 - resolve: no compatible version (Minecraft/loader mismatch) — mod_versions id=… pack=… to see what exists.
 - launch: the game failed to start or crashed — diagnose pack=…, then doctor pack=….
+- manual_download: files that only a person can download are missing — the message lists them with their pages; help topic=workflows says how to go on.
 - agent: the in-game agent is not reachable or the action needs a world — session_status; world_enter for world commands.
 - config: missing configuration (e.g. CurseForge key) — config_set.
+- cancelled: somebody stopped it before it was done (stop also cancels a launch that still downloads).
+- interrupted (only in activity): the program that did it ended before it was done.
 - http / io / hash_mismatch: network or disk problems — retry; check disk space.",
     ),
     (
@@ -173,6 +177,7 @@ pub fn hint(tool: &str, e: &Error) -> Option<String> {
         ("not_found", _) => "overview lists packs, sessions and watches",
         ("invalid", t) => return Some(format!("help tool={t} shows the arguments")),
         ("resolve", _) => "mod_versions id=<slug> pack=<pack> shows the versions compatible with this Minecraft/loader",
+        ("manual_download", _) => "a person has to download the listed files from their pages (into the Downloads folder or <pack>/manual), then launch again; allow_missing=true starts without them",
         ("launch", _) => "diagnose pack=<pack> explains the failure; doctor pack=<pack> fixes common problems",
         ("agent", _) => "session_status shows whether the game is at the title screen or in a world; world commands need world_enter first",
         ("config", _) => "config_set key=<name> value=<value> (e.g. curseforge_api_key)",

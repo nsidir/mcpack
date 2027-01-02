@@ -1,5 +1,5 @@
 import { type ButtonHTMLAttributes, type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { CircleAlert, X } from "lucide-react";
 
 type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: "default" | "primary" | "ghost" | "danger";
@@ -17,8 +17,12 @@ export function IconButton({ label, ...rest }: BtnProps & { label: string }) {
   return <Button icon variant="ghost" title={label} aria-label={label} {...rest} />;
 }
 
-export function Badge({ tone, children }: { tone?: "ok" | "warn" | "error" | "ai"; children: ReactNode }) {
-  return <span className={`badge ${tone ?? ""}`}>{children}</span>;
+export function Badge({ tone, title, children }: { tone?: "ok" | "warn" | "error" | "ai"; title?: string; children: ReactNode }) {
+  return (
+    <span className={`badge ${tone ?? ""}`} title={title}>
+      {children}
+    </span>
+  );
 }
 
 export function Dot({ tone, pulse }: { tone?: "ok" | "warn" | "error"; pulse?: boolean }) {
@@ -62,6 +66,29 @@ export function Empty({ icon, title, children, action }: { icon: ReactNode; titl
       <h3>{title}</h3>
       {children && <p>{children}</p>}
       {action}
+    </div>
+  );
+}
+
+/** Something worth knowing about what is shown below it, with a way to act on it. */
+export function Notice({ tone = "warn", title, children, action }: { tone?: "warn" | "error"; title: string; children?: ReactNode; action?: ReactNode }) {
+  return (
+    <div className={`notice ${tone}`} role="status">
+      <CircleAlert size={15} />
+      <div className="grow">
+        <div style={{ fontWeight: 500 }}>{title}</div>
+        {children && <div className="notice-text selectable">{children}</div>}
+      </div>
+      {action}
+    </div>
+  );
+}
+
+/** How far something is; without a value it only shows that something happens. */
+export function Bar({ value }: { value?: number }) {
+  return (
+    <div className={`bar ${value == null ? "indet" : ""}`}>
+      <i style={value == null ? undefined : { width: `${value * 100}%` }} />
     </div>
   );
 }
@@ -161,6 +188,12 @@ export const fmt = {
     return new Date(t).toLocaleTimeString([], { hour12: false });
   },
 };
+
+/** Join parts of a path the way the system does that `base` comes from. */
+export const joinPath = (base: string, ...parts: string[]) => [base, ...parts].join(base.includes("\\") ? "\\" : "/");
+
+/** 4096 → `4 GB` */
+export const gb = (mb: number) => (mb < 1024 ? `${mb} MB` : `${+(mb / 1024).toFixed(1)} GB`);
 
 export async function copy(text: string) {
   try {

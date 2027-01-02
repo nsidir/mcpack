@@ -16,19 +16,26 @@ import {
   Package,
   Play,
   Plus,
+  CircleArrowUp,
+  FolderOpen,
+  KeyRound,
   RefreshCw,
+  RotateCw,
+  ScanSearch,
   Search,
   Settings,
   Square,
   SquareTerminal,
+  Stethoscope,
   Sun,
   Upload,
   Waypoints,
+  Wrench,
 } from "lucide-react";
-import { backend, type ContentKind, type Loader, LOADER_LABEL, PACK_FORMATS, type PackFormat, type SearchHit, type VersionSummary } from "../api";
-import { agentAction, importPack, isActive, launch, openUrl, pageUrl, profileOf, stop, usePack, useStore } from "../store";
+import { backend, BackendError, type ContentKind, type ContentSource, type Loader, LOADER_LABEL, PACK_FORMATS, type PackFormat, type SearchHit, type VersionSummary } from "../api";
+import { agentAction, checkUpdates, enterKey, examine, importPack, isActive, launch, openFolder, openUrl, pageUrl, plural, profileOf, restartGame, stop, usePack, useStore } from "../store";
 import { CustomContentForm, versionArg, VersionList } from "./ContentDialogs";
-import { Badge, Button, fmt, IconButton, Kbd, Modal, Segmented } from "./ui";
+import { Badge, Button, fmt, IconButton, Kbd, Modal, Notice, Segmented } from "./ui";
 
 // ---------------------------------------------------------- command palette
 
@@ -50,20 +57,32 @@ function useCommands(): Command[] {
   return useMemo(() => {
     const s = useStore.getState();
     const out: Command[] = [];
-    if (pack) {
+    if (pack && !pack.error) {
       const g = pack.name;
-      if (!isActive(instance)) out.push({ id: "launch", group: g, label: "Launch", icon: <Play size={15} />, keys: ["Ctrl", "↵"], run: () => launch(pack) });
+      const active = isActive(instance);
+      if (!active) out.push({ id: "launch", group: g, label: "Launch", icon: <Play size={15} />, keys: ["Ctrl", "↵"], run: () => void launch(pack) });
       out.push({ id: "add", group: g, label: "Add content…", icon: <Plus size={15} />, run: () => s.open("add-content") });
       if (pack.lock === "stale")
         out.push({ id: "resolve", group: g, label: "Resolve lockfile", icon: <RefreshCw size={15} />, run: () => void s.run(backend.resolve(pack.id), "Lockfile resolved") });
-      out.push({ id: "export", group: g, label: "Export modpack…", icon: <Upload size={15} />, run: () => s.open("export-pack") });
+      out.push(
+        { id: "updates", group: g, label: "Check for updates", icon: <CircleArrowUp size={15} />, run: () => { s.setTab("content"); void checkUpdates(pack); } },
+        { id: "check", group: g, label: "Check mods", icon: <ScanSearch size={15} />, run: () => void examine(pack, "check") },
+        { id: "doctor", group: g, label: "Find and fix problems", icon: <Stethoscope size={15} />, run: () => void examine(pack, "doctor") },
+      );
+      if (!active) out.push({ id: "repair", group: g, label: "Repair files", icon: <Wrench size={15} />, run: () => void examine(pack, "repair") });
+      out.push(
+        { id: "folder", group: g, label: "Open instance folder", icon: <FolderOpen size={15} />, run: () => openFolder(pack) },
+        { id: "export", group: g, label: "Export modpack…", icon: <Upload size={15} />, run: () => s.open("export-pack") },
+      );
       if (connected) {
         out.push({ id: "shot", group: g, label: "Take screenshot", icon: <Camera size={15} />, run: () => { s.setTab("agent"); void s.screenshot(pack.id); } });
         out.push({ id: "reload", group: g, label: "Reload resources", icon: <RefreshCw size={15} />, run: () => void agentAction(pack, "reload_resources", {}, "Resources reloaded") });
       }
       // Stop is never the default (first) item: Ctrl+K, Enter must not kill a running game.
-      if (isActive(instance)) out.push({ id: "stop", group: g, label: "Stop session", icon: <Square size={15} />, run: () => stop(pack) });
-      else out.push({ id: "delete", group: g, label: "Delete pack…", icon: <Trash2 size={15} />, run: () => s.open("delete-pack") });
+      if (instance?.status === "running") out.push({ id: "restart", group: g, label: "Restart the game", icon: <RotateCw size={15} />, run: () => void restartGame(pack) });
+      if (active) {
+        if (instance?.status !== "stopping") out.push({ id: "stop", group: g, label: instance?.pid == null ? "Cancel the launch" : "Stop the game", icon: <Square size={15} />, run: () => void stop(pack) });
+      } else out.push({ id: "delete", group: g, label: "Delete pack…", icon: <Trash2 size={15} />, run: () => s.open("delete-pack") });
       out.push(
         { id: "t1", group: "Go to", label: "Overview", icon: <Gauge size={15} />, keys: ["Ctrl", "1"], run: () => s.setTab("overview") },
         { id: "t2", group: "Go to", label: "Content", icon: <Boxes size={15} />, keys: ["Ctrl", "2"], run: () => s.setTab("content") },
@@ -188,14 +207,21 @@ const KINDS: { value: ContentKind; label: string }[] = [
   { value: "datapack", label: "Data packs" },
 ];
 
+const SOURCES: { value: ContentSource; label: string }[] = [
+  { value: "modrinth", label: "Modrinth" },
+  { value: "curseforge", label: "CurseForge" },
+];
+
 export function AddContentDialog() {
   const isOpen = useStore((s) => s.dialog === "add-content");
   const open = useStore((s) => s.open);
   const pack = usePack();
-  const owned = useStore((s) => (pack ? s.content[pack.id]?.length : 0));
+  const owned = useStore((s) => (pack ? s.content[pack.id] : undefined));
   const [kind, setKind] = useState<ContentKind>("mod");
+  const [source, setSource] = useState<ContentSource>("modrinth");
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[] | null>(null);
+  const [error, setError] = useState<{ code: string; message: string } | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
   const [mode, setMode] = useState<"search" | "custom">("search");
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -205,28 +231,41 @@ export function AddContentDialog() {
     let stale = false;
     const t = setTimeout(async () => {
       try {
-        const r = await backend.search(pack.id, query, kind);
-        if (!stale) setHits(r);
-      } catch {
-        if (!stale) setHits([]);
+        const r = await backend.search(pack.id, query.trim(), kind, source);
+        if (stale) return;
+        setHits(r);
+        setError(null);
+      } catch (err) {
+        if (stale) return;
+        setHits(null);
+        setError({ code: err instanceof BackendError ? err.code : "other", message: err instanceof Error ? err.message : String(err) });
       }
-    }, 180);
+    }, 250);
     return () => {
       stale = true;
       clearTimeout(t);
     };
-  }, [isOpen, pack, query, kind, owned, mode]);
+  }, [isOpen, pack?.id, query, kind, source, mode]);
 
   useEffect(() => {
     if (!isOpen) {
       setQuery("");
       setHits(null);
+      setError(null);
       setMode("search");
       setExpanded(null);
     }
   }, [isOpen]);
 
   if (!pack) return null;
+  const site = SOURCES.find((s) => s.value === source)!.label;
+  // What is already there, by the name in the address of its page.
+  const has = new Set((owned ?? []).map((c) => `${c.source}:${c.slug}`));
+  const choose = <T,>(set: (v: T) => void) => (v: T) => {
+    set(v);
+    setHits(null);
+    setError(null);
+  };
 
   const add = async (hit: SearchHit, version?: VersionSummary) => {
     setAdding(hit.slug);
@@ -255,14 +294,15 @@ export function AddContentDialog() {
         {mode === "search" && (
           <div className="search">
             <Search size={14} />
-            <input className="input" autoFocus placeholder="Search Modrinth and CurseForge" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <input className="input" autoFocus placeholder={`Search ${site}`} value={query} onChange={(e) => setQuery(e.target.value)} />
+            <Segmented value={source} onChange={choose(setSource)} options={SOURCES} label="Where to search" />
           </div>
         )}
         <div className="row">
-          <Segmented value={kind} onChange={setKind} options={KINDS} label="Content type" />
+          <Segmented value={kind} onChange={choose(setKind)} options={KINDS} label="Content type" />
           <span className="grow" />
-          <span className="faint" style={{ fontSize: 12, textTransform: "capitalize" }}>
-            {pack.minecraft} · {pack.loader}
+          <span className="faint" style={{ fontSize: 12 }}>
+            {pack.minecraft} · {LOADER_LABEL[pack.loader]}
           </span>
         </div>
       </div>
@@ -270,11 +310,30 @@ export function AddContentDialog() {
         <CustomContentForm pack={pack} kind={kind} />
       ) : (
         <div className="hits">
-          {hits === null && <div className="pal-empty">Searching…</div>}
-          {hits?.length === 0 && <div className="pal-empty">No compatible results{query && ` for “${query}”`}</div>}
+          {error ? (
+            <div className="modal-body">
+              <Notice
+                title={error.code === "config" ? "CurseForge needs an API key" : `${site} could not be searched`}
+                action={
+                  error.code === "config" && (
+                    <Button size="sm" onClick={enterKey}>
+                      <KeyRound size={13} />
+                      Enter a key
+                    </Button>
+                  )
+                }
+              >
+                {error.message.replace(/^missing configuration: /, "")}
+              </Notice>
+            </div>
+          ) : (
+            hits === null && <div className="pal-empty">Searching…</div>
+          )}
+          {hits?.length === 0 && <div className="pal-empty">Nothing on {site} fits this pack{query.trim() && ` and “${query.trim()}”`}</div>}
           {hits?.map((h) => {
             const url = h.url ?? pageUrl(h);
             const isOpenRow = expanded === h.slug;
+            const installed = has.has(`${h.source}:${h.slug}`);
             return (
               <div key={h.slug} className="hit-wrap">
                 <div className="hit">
@@ -282,7 +341,7 @@ export function AddContentDialog() {
                   <div className="grow">
                     <div className="row">
                       <span style={{ fontWeight: 500 }}>{h.name}</span>
-                      <Badge>{h.source === "modrinth" ? "Modrinth" : "CurseForge"}</Badge>
+                      {installed && <Badge tone="ok">In the pack</Badge>}
                       <span className="faint" style={{ fontSize: 12 }}>
                         {fmt.count(h.downloads)} downloads
                       </span>
@@ -291,7 +350,7 @@ export function AddContentDialog() {
                   </div>
                   {h.latest && <span className="mono faint">{h.latest}</span>}
                   {url && (
-                    <IconButton size="sm" label={`Open ${h.name} on ${h.source === "modrinth" ? "Modrinth" : "CurseForge"}`} onClick={() => openUrl(url)}>
+                    <IconButton size="sm" label={`Open ${h.name} on ${site}`} onClick={() => openUrl(url)}>
                       <ExternalLink size={13} />
                     </IconButton>
                   )}
@@ -299,7 +358,7 @@ export function AddContentDialog() {
                     Versions
                     <ChevronDown size={13} style={{ transform: isOpenRow ? "rotate(180deg)" : undefined }} />
                   </Button>
-                  <Button size="sm" disabled={adding !== null} onClick={() => void add(h)} aria-label={`Add latest ${h.name}`} title="Add the latest compatible version">
+                  <Button size="sm" disabled={adding !== null || installed} onClick={() => void add(h)} aria-label={`Add latest ${h.name}`} title={installed ? "Already in the pack" : "Add the latest compatible version"}>
                     {adding === h.slug ? <LoaderCircle size={13} className="spin" /> : <Plus size={13} />}
                     Add
                   </Button>
@@ -315,7 +374,7 @@ export function AddContentDialog() {
                         </button>
                       )}
                     </div>
-                    <VersionList pack={pack} item={h} busy={adding !== null} action="Add" onPick={(v) => void add(h, v)} />
+                    <VersionList pack={pack} item={h} busy={adding !== null} action={installed ? "Use" : "Add"} onPick={(v) => void add(h, v)} />
                   </div>
                 )}
               </div>
@@ -338,33 +397,37 @@ export function NewPackDialog() {
   const open = useStore((s) => s.open);
   const [name, setName] = useState("");
   const [versions, setVersions] = useState<string[]>(FALLBACK_MC_VERSIONS);
-  const [minecraft, setMinecraft] = useState(FALLBACK_MC_VERSIONS[0]);
+  const [snapshots, setSnapshots] = useState(false);
+  /** Nothing chosen: the newest. */
+  const [chosen, setChosen] = useState<string | null>(null);
+  const minecraft = chosen && versions.includes(chosen) ? chosen : versions[0];
   const [loader, setLoader] = useState<Loader>("fabric");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
     setName("");
+    setChosen(null);
+    setSnapshots(false);
+  }, [isOpen]);
+  useEffect(() => {
+    if (!isOpen) return;
     let live = true;
     backend
-      .minecraftVersions()
-      .then((v) => {
-        if (!live || v.length === 0) return;
-        setVersions(v);
-        setMinecraft((cur) => (v.includes(cur) && cur !== FALLBACK_MC_VERSIONS[0] ? cur : v[0]));
-      })
+      .minecraftVersions(snapshots)
+      .then((v) => live && v.length > 0 && setVersions(v))
       .catch(() => {});
     return () => {
       live = false;
     };
-  }, [isOpen]);
+  }, [isOpen, snapshots]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim() || busy) return;
     setBusy(true);
     const s = useStore.getState();
-    const pack = await s.run(backend.createPack({ name, minecraft, loader }));
+    const pack = await s.run(backend.createPack({ name: name.trim(), minecraft, loader }));
     setBusy(false);
     if (pack) {
       s.open(null);
@@ -383,7 +446,7 @@ export function NewPackDialog() {
           <div className="field-row">
             <div className="field">
               <label htmlFor="np-mc">Minecraft</label>
-              <select id="np-mc" className="select" value={minecraft} onChange={(e) => setMinecraft(e.target.value)}>
+              <select id="np-mc" className="select" value={minecraft} onChange={(e) => setChosen(e.target.value)}>
                 {versions.map((v) => (
                   <option key={v}>{v}</option>
                 ))}
@@ -400,6 +463,10 @@ export function NewPackDialog() {
               </select>
             </div>
           </div>
+          <label className="check">
+            <input type="checkbox" checked={snapshots} onChange={(e) => setSnapshots(e.target.checked)} />
+            <span>Show snapshots, too</span>
+          </label>
           <p className="faint" style={{ fontSize: 12 }}>
             Creates a folder with a <span className="mono">pack.toml</span> you, the CLI and AI agents can all edit.
           </p>
@@ -453,8 +520,7 @@ export function ExportPackDialog() {
     setBusy(false);
     if (!r) return;
     s.open(null);
-    const n = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
-    s.toast("ok", `Exported ${n(r.files, "file")}${r.overrides ? ` and ${n(r.overrides, "override")}` : ""} to ${r.path}`);
+    s.toast("ok", `Exported ${plural(r.files, "file")}${r.overrides ? ` and ${plural(r.overrides, "override")}` : ""} to ${r.path}`);
     if (r.warnings.length) s.toast("info", r.warnings.length === 1 ? r.warnings[0] : `${r.warnings[0]} (+${r.warnings.length - 1} more warnings, see Activity)`);
   };
 

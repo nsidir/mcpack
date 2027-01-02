@@ -22,10 +22,13 @@ pub mod events;
 pub mod graph;
 pub mod guide;
 pub mod hotswap;
+pub mod import;
 pub mod registry;
+pub mod repair;
 pub mod runtime;
 pub mod tools;
 pub mod error;
+pub mod export;
 pub mod http;
 pub mod install;
 pub mod instance;
@@ -34,14 +37,17 @@ pub mod meta;
 pub mod mrpack;
 pub mod pack;
 pub mod paths;
+pub mod process;
 pub mod resolve;
 pub mod source;
 pub mod testing;
+#[cfg(test)]
+mod test_server;
 pub mod util;
 pub mod watch;
 pub mod world;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,9 +60,8 @@ pub use launch::{LaunchOptions, Session, SessionStatus};
 pub use pack::schema::{LoaderKind, ModKind, ModSpec, Source};
 pub use pack::Pack;
 
-use crate::agent::AgentEndpoint;
 use crate::check::CheckReport;
-use crate::diagnose::{Diagnosis, Problem};
+use crate::diagnose::Problem;
 use crate::install::InstallSummary;
 use crate::instance::SyncReport;
 use crate::pack::edit::{self, PackEditor};
@@ -88,13 +93,26 @@ impl Ctx {
 pub struct Launcher {
     pub(crate) ctx: Arc<Ctx>,
     pub(crate) sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
+    /// Games that other mcpack processes started.
+    pub(crate) records: Arc<registry::Sessions>,
+    pub(crate) starting: launch::control::StartingGames,
     pub(crate) watches: Arc<Mutex<HashMap<String, watch::WatchHandle>>>,
-    pack_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
+    pack_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Last mod graph per source path (rebuilt when its files change).
     graphs: Arc<Mutex<HashMap<PathBuf, Arc<graph::Graph>>>>,
     /// Held while a graph is built, so that a second request for it waits instead of building it again.
     graph_build: Arc<tokio::sync::Mutex<()>>,
 }
+
+/// The right to change a pack and its instances, for as long as this lives.
+pub(crate) struct PackGuard {
+    // In this order: the file is free before the next one in this process wants it.
+    _between_processes: Option<process::FileLock>,
+    _in_process: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Longer than any download should take.
+const PACK_LOCK_PATIENCE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LockSummaryEntry {
@@ -106,18 +124,21 @@ pub struct LockSummaryEntry {
     pub kind: ModKind,
     /// modrinth | curseforge | local
     pub source: String,
-    /// Client/server side (not tracked yet; always "both").
-    pub side: String,
     /// Pulled in as a dependency rather than declared in pack.toml.
     pub dependency: bool,
     pub size: u64,
     pub filename: String,
+    /// Keys of the entries it needs.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deps: Vec<String>,
+    /// Its author only allows downloads from the project page.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub manual: bool,
     /// Requested directly in pack.toml (vs. pulled in as a dependency).
     pub top_level: bool,
+    /// pack.toml names an exact version, and updating everything leaves it alone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +154,20 @@ pub struct PackInfo {
     pub lock_stale: bool,
     pub content: Vec<LockSummaryEntry>,
     pub running_sessions: Vec<String>,
+    pub memory: MemoryInfo,
+}
+
+/// Memory for the game, in MB.
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryInfo {
+    /// `jvm.memory` of the pack.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set: Option<u64>,
+    /// What the game gets when the pack does not say: it depends on the mods and the computer.
+    pub automatic: u64,
+    /// What the computer has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computer: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,11 +208,13 @@ impl Launcher {
     }
 
     fn with_paths(paths: Paths) -> Result<Self> {
-        let config = GlobalConfig::load(&paths)?;
+        let config = GlobalConfig::load(&paths);
         let http = http::Http::new(config.download_concurrency)?;
         Ok(Self {
             ctx: Arc::new(Ctx { paths, config: std::sync::RwLock::new(config), http, platform: meta::Platform::current(), events: events::EventBus::default() }),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            records: Arc::default(),
+            starting: Arc::default(),
             watches: Arc::new(Mutex::new(HashMap::new())),
             pack_locks: Arc::new(Mutex::new(HashMap::new())),
             graphs: Arc::new(Mutex::new(HashMap::new())),
@@ -193,17 +230,31 @@ impl Launcher {
         &self.ctx.paths.home
     }
 
-    fn norm(dir: &Path) -> PathBuf {
+    /// The folder of a pack as an absolute path without `..`, given that folder or its `pack.toml`.
+    pub(crate) fn norm(dir: &Path) -> PathBuf {
         let d = pack::pack_dir(dir);
-        std::path::absolute(&d).unwrap_or(d)
+        let d = std::path::absolute(&d).unwrap_or(d);
+        match d.components().any(|c| c == std::path::Component::ParentDir) {
+            true => std::fs::canonicalize(&d).unwrap_or(d),
+            false => d,
+        }
     }
 
-    async fn lock_pack(&self, dir: &Path) -> tokio::sync::OwnedMutexGuard<()> {
-        let m = {
-            let mut locks = self.pack_locks.lock().expect("pack locks");
-            locks.entry(dir.to_path_buf()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
-        };
-        m.lock_owned().await
+    /// Wait until nothing else changes this pack: no other call, and no other mcpack process.
+    pub(crate) async fn lock_pack(&self, dir: &Path) -> Result<PackGuard> {
+        let key = util::path_key(dir);
+        let m = self.pack_locks.lock().expect("pack locks").entry(key.clone()).or_default().clone();
+        let in_process = m.lock_owned().await;
+        let file = self.ctx.paths.home.join("locks").join(format!("{}.lock", util::sha1_bytes(key.as_bytes())));
+        let wait = || self.ctx.events.progress(Some(&dir.display().to_string()), None, "resolve", None, "waiting for another mcpack program that works on this pack");
+        let between_processes = process::FileLock::wait(&file, PACK_LOCK_PATIENCE, wait).await.map_err(|e| Error::io(dir, e))?;
+        Ok(PackGuard { _between_processes: between_processes, _in_process: in_process })
+    }
+
+    /// Files that a mod (or other content) of the pack brings with it, by their names.
+    pub(crate) fn files_of(&self, dir: &Path, spec: &ModSpec) -> Result<Vec<String>> {
+        let lock = LockFile::load(dir)?.unwrap_or_default();
+        Ok(lock.closure(&[spec.resolution_fingerprint()]).into_iter().map(|e| e.filename.clone()).collect())
     }
 
     // ------------------------------------------------------------------ meta
@@ -234,14 +285,14 @@ impl Launcher {
         let dir = Self::norm(dir);
         let pack = Pack::load(&dir)?;
         let lock = LockFile::load(&dir)?;
-        let all_fps: Vec<String> = pack.all_specs().iter().map(|s| s.resolution_fingerprint()).collect();
+        let asked: HashMap<String, bool> = pack.all_specs().iter().map(|s| (s.resolution_fingerprint(), s.is_pinned())).collect();
         let content = lock
             .as_ref()
             .map(|l| {
                 l.entries
                     .iter()
                     .map(|e| {
-                        let top = e.requested_by.iter().any(|f| all_fps.contains(f));
+                        let by: Vec<bool> = e.requested_by.iter().filter_map(|f| asked.get(f).copied()).collect();
                         LockSummaryEntry {
                             key: e.key.clone(),
                             slug: e.slug.clone().unwrap_or_else(|| match e.source {
@@ -257,26 +308,28 @@ impl Launcher {
                                 Source::Url | Source::File => "local",
                             }
                             .into(),
-                            side: "both".into(),
-                            dependency: !top,
+                            dependency: by.is_empty(),
                             size: e.size.unwrap_or(0),
                             filename: e.filename.clone(),
                             deps: e.deps.clone(),
                             manual: e.manual,
-                            top_level: top,
+                            top_level: !by.is_empty(),
+                            pinned: !by.is_empty() && by.iter().all(|pinned| *pinned) && matches!(e.source, Source::Modrinth | Source::Curseforge),
                         }
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let running = self
-            .sessions
-            .lock()
-            .expect("sessions")
-            .values()
-            .filter(|s| s.pack_dir == dir && s.running())
-            .map(|s| s.id.clone())
-            .collect();
+        let mods = lock.as_ref().map_or(0, |l| l.entries.iter().filter(|e| e.kind == ModKind::Mod).count());
+        let mods = mods.max(launch::memory::count_mods(&paths::instance_dir(&dir, pack::DEFAULT_PROFILE)));
+        let computer = process::total_memory_mb();
+        let memory = MemoryInfo {
+            set: pack.file.jvm.memory.as_deref().and_then(launch::memory::parse_mb),
+            automatic: launch::memory::default_mb(&pack.file.pack.minecraft, mods, computer),
+            computer,
+        };
+        let sessions = self.sessions().into_iter();
+        let running = sessions.filter(|s| s.running && util::same_path(Path::new(&s.pack_dir), &dir)).map(|s| s.id).collect();
         Ok(PackInfo {
             dir: dir.display().to_string(),
             name: pack.file.pack.name.clone(),
@@ -289,6 +342,7 @@ impl Launcher {
             lock_stale: lock.as_ref().is_none_or(|l| l.inputs != pack.resolution_inputs()),
             content,
             running_sessions: running,
+            memory,
         })
     }
 
@@ -317,7 +371,7 @@ impl Launcher {
     /// Set a pack.toml value by path. Comments and layout are preserved; invalid results are rejected.
     pub async fn pack_set(&self, dir: &Path, path: &str, value: &serde_json::Value) -> Result<EditResult> {
         let dir = Self::norm(dir);
-        let _g = self.lock_pack(&dir).await;
+        let _g = self.lock_pack(&dir).await?;
         let mut ed = PackEditor::open(&dir)?;
         ed.set(&edit::parse_path(path)?, value)?;
         ed.save()?;
@@ -326,7 +380,7 @@ impl Launcher {
 
     pub async fn pack_unset(&self, dir: &Path, path: &str) -> Result<EditResult> {
         let dir = Self::norm(dir);
-        let _g = self.lock_pack(&dir).await;
+        let _g = self.lock_pack(&dir).await?;
         let mut ed = PackEditor::open(&dir)?;
         let removed = ed.unset(&edit::parse_path(path)?)?;
         ed.save()?;
@@ -337,43 +391,122 @@ impl Launcher {
     /// if resolution fails (so the pack never ends up unresolvable).
     pub async fn pack_add(&self, dir: &Path, profile: Option<&str>, spec: ModSpec, resolve: bool) -> Result<EditResult> {
         let dir = Self::norm(dir);
-        let _g = self.lock_pack(&dir).await;
-        let backup = std::fs::read_to_string(dir.join(pack::PACK_FILE)).map_err(|e| Error::io(&dir, e))?;
+        let _g = self.lock_pack(&dir).await?;
+        let names = names_of(&dir, &format!("{}:{}", spec.source.as_str(), spec.ident()))?;
         let mut ed = PackEditor::open(&dir)?;
-        let replaced = ed.add_mod(profile, &spec)?;
-        ed.save()?;
-        let report = if resolve {
-            match self.resolve_inner(&dir, UpdatePolicy { all: false, only: vec![spec.ident()] }).await {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    util::write_atomic(&dir.join(pack::PACK_FILE), backup.as_bytes())?;
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
+        let replaced = ed.add_mod(profile, &spec, &names)?;
+        let report = self.save_edit(&dir, ed, resolve.then(|| UpdatePolicy { all: false, only: vec![spec.ident()] })).await?;
         Ok(EditResult { pack: self.pack_show(&dir)?, resolve: report, replaced: Some(replaced), removed: None })
     }
 
+    /// Take content out of a profile; without one, out of the base pack, or else out of the profiles that have it.
     pub async fn pack_remove(&self, dir: &Path, profile: Option<&str>, ident: &str, resolve: bool) -> Result<EditResult> {
         let dir = Self::norm(dir);
-        let _g = self.lock_pack(&dir).await;
+        let _g = self.lock_pack(&dir).await?;
+        let meant = meant(&dir, ident)?;
         let mut ed = PackEditor::open(&dir)?;
-        let removed = ed.remove_mod(profile, ident)?;
-        if removed == 0 {
-            return Err(Error::NotFound(format!("no mod matching '{ident}' in {}", profile.unwrap_or("base pack"))));
+        let mut removed = ed.remove_mod(profile, &meant)?;
+        if removed == 0 && profile.is_none() {
+            for (name, p) in Pack::load(&dir)?.file.profiles {
+                if p.mods.iter().any(&meant) {
+                    removed += ed.remove_mod(Some(&name), &meant)?;
+                }
+            }
         }
-        ed.save()?;
-        let report = if resolve { Some(self.resolve_inner(&dir, UpdatePolicy::default()).await?) } else { None };
+        if removed == 0 {
+            let needed_by = LockFile::load(&dir)?.map(|l| l.needed_by(ident)).unwrap_or_default();
+            return Err(match needed_by.is_empty() {
+                false => Error::Invalid(format!("'{ident}' is only there because {} needs it, and stays as long as that does", needed_by.join(", "))),
+                true => Error::NotFound(format!("no mod matching '{ident}' in {}", profile.unwrap_or("this pack"))),
+            });
+        }
+        let report = self.save_edit(&dir, ed, resolve.then(UpdatePolicy::default)).await?;
         Ok(EditResult { pack: self.pack_show(&dir)?, resolve: report, replaced: None, removed: Some(removed) })
+    }
+
+    /// Save an edit and resolve the pack with it. When that fails, the pack is as it was before.
+    async fn save_edit(&self, dir: &Path, ed: PackEditor, resolve: Option<UpdatePolicy>) -> Result<Option<ResolveReport>> {
+        let file = dir.join(pack::PACK_FILE);
+        let before = std::fs::read(&file).map_err(|e| Error::io(&file, e))?;
+        ed.save()?;
+        let Some(policy) = resolve else { return Ok(None) };
+        match self.resolve_inner(dir, policy).await {
+            Ok(r) => Ok(Some(r)),
+            Err(e) => {
+                util::write_atomic(&file, &before)?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Bring content to the newest versions: everything, or only `ids`. Versions that `pack.toml` names
+    /// are given up for that, in the base pack and in every profile.
+    pub async fn update(&self, dir: &Path, ids: Vec<String>) -> Result<ResolveReport> {
+        let dir = Self::norm(dir);
+        let _g = self.lock_pack(&dir).await?;
+        let pack = Pack::load(&dir)?;
+        let lists = std::iter::once((None, &pack.file.mods)).chain(pack.file.profiles.iter().map(|(name, p)| (Some(name.as_str()), &p.mods)));
+        let mut names = Vec::new();
+        for id in &ids {
+            names.push((id, names_of(&dir, id)?));
+        }
+        let mut ed = PackEditor::open(&dir)?;
+        let mut known = HashSet::new();
+        for (profile, specs) in lists {
+            for spec in specs {
+                let meant: Vec<&String> = names.iter().filter(|(_, n)| n.iter().any(|n| spec.matches(n))).map(|(id, _)| *id).collect();
+                if meant.is_empty() && !ids.is_empty() {
+                    continue;
+                }
+                known.extend(meant);
+                if spec.is_pinned() && matches!(spec.source, Source::Modrinth | Source::Curseforge) {
+                    let mut free = spec.clone();
+                    free.unpin();
+                    ed.replace_mod(profile, spec, &free)?;
+                }
+            }
+        }
+        // One that is only in the lock is a dependency; it can be updated by itself.
+        if let Some((id, _)) = names.iter().find(|(id, n)| !known.contains(id) && n.len() == 1) {
+            return Err(Error::NotFound(format!("'{id}' in this pack")));
+        }
+        let policy = UpdatePolicy { all: ids.is_empty(), only: ids.clone() };
+        Ok(self.save_edit(&dir, ed, Some(policy)).await?.expect("asked to resolve"))
+    }
+
+    /// Install the file `old` of the pack under the name `new`.
+    pub(crate) async fn rename_file(&self, dir: &Path, old: &str, new: &str) -> Result<ResolveReport> {
+        let dir = Self::norm(dir);
+        let _g = self.lock_pack(&dir).await?;
+        let pack = Pack::load(&dir)?;
+        let lock = LockFile::load(&dir)?.unwrap_or_default();
+        let entry = lock.entries.iter().find(|e| e.filename == old).ok_or_else(|| Error::NotFound(format!("file '{old}' in this pack")))?;
+        let names = lock.names_of(&entry.key);
+        let mut ed = PackEditor::open(&dir)?;
+        let mut listed = false;
+        for (profile, specs) in std::iter::once((None, &pack.file.mods)).chain(pack.file.profiles.iter().map(|(name, p)| (Some(name.as_str()), &p.mods))) {
+            for spec in specs.iter().filter(|s| names.iter().any(|n| s.matches(n))) {
+                // Of several versions of a project, only the one meant.
+                if spec.is_pinned() && !matches!(spec.version_spec(), v if v == entry.version_id || v == entry.version_number) {
+                    continue;
+                }
+                listed |= ed.replace_mod(profile, spec, &ModSpec { filename: Some(new.to_string()), ..spec.clone() })?;
+            }
+        }
+        if !listed {
+            // Only there because another mod needs it: now it gets an entry of its own.
+            let id = Some(entry.slug.clone().unwrap_or_else(|| entry.project_id.clone()));
+            let spec = ModSpec { source: entry.source, id, filename: Some(new.to_string()), ..Default::default() };
+            ed.add_mod(None, &spec, &names)?;
+        }
+        Ok(self.save_edit(&dir, ed, Some(UpdatePolicy::default())).await?.expect("asked to resolve"))
     }
 
     // ------------------------------------------------------------------ resolve / sync
 
     pub async fn resolve(&self, dir: &Path, policy: UpdatePolicy) -> Result<ResolveReport> {
         let dir = Self::norm(dir);
-        let _g = self.lock_pack(&dir).await;
+        let _g = self.lock_pack(&dir).await?;
         self.resolve_inner(&dir, policy).await
     }
 
@@ -395,13 +528,11 @@ impl Launcher {
         Ok(report.changed)
     }
 
-    /// Load the lock, re-resolving if pack.toml changed since it was written.
-    pub async fn ensure_lock(&self, pack: &Pack) -> Result<(LockFile, Option<ResolveReport>)> {
+    /// Load the lock, re-resolving if pack.toml changed since it was written. Needs the pack's lock.
+    pub(crate) async fn ensure_lock(&self, pack: &Pack) -> Result<(LockFile, Option<ResolveReport>)> {
         let old = LockFile::load(&pack.dir)?;
-        if let Some(l) = &old {
-            if l.inputs == pack.resolution_inputs() {
-                return Ok((l.clone(), None));
-            }
+        if let Some(l) = old.as_ref().filter(|l| l.inputs == pack.resolution_inputs()) {
+            return Ok((l.clone(), None));
         }
         let (lock, mut report) = resolve::resolve(&self.ctx, pack, old.as_ref(), UpdatePolicy::default()).await?;
         lock.save(&pack.dir)?;
@@ -412,11 +543,15 @@ impl Launcher {
     /// Make the instance for `profile` match the pack. `dry_run` reports without writing.
     pub async fn sync(&self, dir: &Path, profile: &str, agent: Option<bool>, dry_run: bool) -> Result<SyncReport> {
         let dir = Self::norm(dir);
-        let _g = self.lock_pack(&dir).await;
+        let _g = self.lock_pack(&dir).await?;
         let pack = Pack::load(&dir)?;
-        let (lock, _) = self.ensure_lock(&pack).await?;
+        pack.effective(profile)?;
+        let (lock, resolved) = self.ensure_lock(&pack).await?;
         let mut report = instance::sync(&self.ctx, &pack, &lock, profile, agent, dry_run).await?;
-        if !dry_run && self.find_session(&dir, profile).is_some() && report.restart_required {
+        if let Some(r) = resolved {
+            report.warnings.splice(0..0, r.warnings);
+        }
+        if !dry_run && report.restart_required && self.running_session(&dir, profile).is_some() {
             report.warnings.push("a session for this profile is running; restart it to apply all changes".into());
         }
         Ok(report)
@@ -425,12 +560,13 @@ impl Launcher {
     /// Download the game, loader, libraries, assets and Java for a pack.
     pub async fn install(&self, dir: &Path, profile: &str) -> Result<InstallSummary> {
         let dir = Self::norm(dir);
+        let _g = self.lock_pack(&dir).await?;
         let pack = Pack::load(&dir)?;
-        let (lock, _) = self.ensure_lock(&pack).await?;
         let eff = pack.effective(profile)?;
+        let (lock, _) = self.ensure_lock(&pack).await?;
         let ev = self.ctx.events.clone();
         let pack_s = dir.display().to_string();
-        let (_, summary) = install::install(&self.ctx, &eff.minecraft, lock.loader, &lock.loader_version, eff.jvm.java.as_deref(), &|phase, f, d| {
+        let (_, summary) = install::install(&self.ctx, &eff.minecraft, lock.loader, &lock.loader_version, eff.jvm.java.as_deref(), false, &|phase, f, d| {
             ev.progress_profile(Some(&pack_s), Some(profile), None, phase, f, d)
         })
         .await?;
@@ -440,11 +576,11 @@ impl Launcher {
     /// Pre-launch validation: syncs the instance, then checks jars, deps, Java and manual downloads.
     pub async fn check(&self, dir: &Path, profile: &str) -> Result<CheckReport> {
         let dir = Self::norm(dir);
-        let _g = self.lock_pack(&dir).await;
+        let _g = self.lock_pack(&dir).await?;
         let pack = Pack::load(&dir)?;
         let (lock, _) = self.ensure_lock(&pack).await?;
-        let running = self.find_session(&dir, profile).is_some();
-        let sync = instance::sync(&self.ctx, &pack, &lock, profile, Some(false), running).await?;
+        let running = self.running_session(&dir, profile).is_some();
+        let sync = instance::sync(&self.ctx, &pack, &lock, profile, None, running).await?;
         let eff = pack.effective(profile)?;
         let mut problems: Vec<Problem> = Vec::new();
         for m in &sync.missing_manual {
@@ -462,8 +598,9 @@ impl Launcher {
         for w in &sync.warnings {
             problems.push(Problem::warning("sync_warning", w.clone()));
         }
-        let keys: std::collections::BTreeSet<&str> = lock.entries.iter().map(|e| e.key.as_str()).collect();
-        for e in &lock.entries {
+        let entries = lock.closure(&eff.top_fingerprints());
+        let keys: std::collections::BTreeSet<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        for e in &entries {
             for inc in &e.incompatible {
                 if keys.contains(inc.as_str()) {
                     problems.push(
@@ -474,33 +611,66 @@ impl Launcher {
             }
         }
         let inst = paths::instance_dir(&dir, profile);
-        let (mods, non_mods) = check::scan_mods_dir(&inst.join("mods"), lock.loader)?;
+        let (at, loader, mc) = (inst.clone(), lock.loader, eff.minecraft.clone());
+        let check::Scan { mods, unknown, problems: of_files } = tokio::task::spawn_blocking(move || check::scan(&at, loader, &mc)).await.map_err(|e| Error::Other(e.to_string()))?;
+        problems.extend(of_files);
         let java_major = install::version_json(&self.ctx, &eff.minecraft, lock.loader, &lock.loader_version)
             .await
             .ok()
-            .and_then(|v| v.java_version.map(|j| j.major_version))
-            .or(Some(17));
+            .and_then(|v| v.java_version.map(|j| j.major_version));
         if lock.loader != LoaderKind::Vanilla {
             problems.extend(check::check_mods(&mods, &eff.minecraft, java_major, lock.loader, &lock.loader_version));
         } else if !mods.is_empty() {
             problems.push(Problem::warning("vanilla_with_mods", "pack is vanilla but mods/ contains mod jars; they will not load"));
         }
-        for f in non_mods {
-            problems.push(Problem::warning(
-                "not_a_mod",
-                format!("mods/{f} has no mod metadata (fabric.mod.json, quilt.mod.json, mods.toml, neoforge.mods.toml or mcmod.info)"),
-            ));
+        for f in unknown {
+            // Old Forge puts every file on the class path, so libraries can be there for a reason.
+            let old = check::is_old_forge(lock.loader, &eff.minecraft);
+            let p = Problem::warning("not_a_mod", format!("mods/{f} contains no mod"));
+            problems.push(Problem { severity: if old { "info".into() } else { p.severity.clone() }, ..p });
         }
+        problems.extend(self.check_settings(&eff, &inst, java_major).await);
         let ok = !problems.iter().any(|p| p.severity == "error");
         Ok(CheckReport {
             ok,
             mods_scanned: mods.len(),
             mods: mods
                 .iter()
+                .filter(|m| !m.id.is_empty())
                 .map(|m| check::ModSummary { id: m.id.clone(), version: m.version.clone(), file: m.file.clone() })
                 .collect(),
             problems,
         })
+    }
+
+    /// Settings that would keep the game from starting.
+    async fn check_settings(&self, eff: &pack::EffectiveProfile, inst: &Path, java_needed: Option<u32>) -> Vec<Problem> {
+        let mut out = Vec::new();
+        let sizes = [("jvm.memory", &eff.jvm.memory), ("jvm.min_memory", &eff.jvm.min_memory)];
+        let read = sizes.map(|(name, v)| v.as_deref().map(|v| launch::memory::setting(name, v)));
+        for e in read.iter().flatten().filter_map(|r| r.as_ref().err()) {
+            out.push(Problem::error("jvm_options", e.to_string()).suggest("pack_set path=\"jvm.memory\" value=\"4G\", or pack_unset it to let mcpack choose"));
+        }
+        let heap = read[0].as_ref().and_then(|r| r.as_ref().ok().copied());
+        if let (Some(heap), Some(most)) = (heap, process::total_memory_mb().map(launch::memory::most_for)) {
+            if heap > most {
+                let (heap, most) = (launch::memory::shown(heap), launch::memory::shown(most));
+                out.push(Problem::warning("system_memory", format!("jvm.memory is {heap}, but this computer can only spare {most}; the game gets {most}")));
+            }
+        }
+        let (default, n) = launch::memory::default_for(&eff.minecraft, inst);
+        if let Some(heap) = heap.filter(|h| h * 2 <= default) {
+            let (heap, default) = (launch::memory::shown(heap), launch::memory::shown(default));
+            out.push(Problem::warning("low_memory", format!("jvm.memory is {heap}, which is little for {n} mods: the game will be slow or run out of memory")).suggest(format!("pack_set path=\"jvm.memory\" value=\"{default}\"")));
+        }
+        if let Some(j) = eff.jvm.java.as_deref().filter(|j| !j.trim().is_empty()) {
+            let why = match meta::java::detect_major(&meta::java::executable(j)).await {
+                None => Some(format!("jvm.java is {j}, which is not a working Java")),
+                Some(m) => java_needed.filter(|n| m < *n).map(|n| format!("jvm.java is {j}, which is Java {m}; this version of Minecraft needs Java {n}")),
+            };
+            out.extend(why.map(|w| Problem::error("wrong_java", w).suggest("pack_unset path=\"jvm.java\": mcpack then uses the right Java")));
+        }
+        out
     }
 
     /// How the pack's mods relate (see [`graph`]). Syncs the instance first when it never was.
@@ -510,10 +680,10 @@ impl Launcher {
         let eff = pack.effective(profile)?;
         let inst = paths::instance_dir(&dir, profile);
         let lock = {
-            let _g = self.lock_pack(&dir).await;
+            let _g = self.lock_pack(&dir).await?;
             let (lock, _) = self.ensure_lock(&pack).await?;
-            let running = self.find_session(&dir, profile).is_some();
-            instance::sync(&self.ctx, &pack, &lock, profile, Some(false), running).await?;
+            let running = self.running_session(&dir, profile).is_some();
+            instance::sync(&self.ctx, &pack, &lock, profile, None, running).await?;
             lock
         };
         let name = pack.file.pack.name.clone();
@@ -552,7 +722,7 @@ impl Launcher {
         let inst = paths::instance_dir(&Self::norm(dir), profile);
         let latest = runtime::recordings(&inst).into_iter().rfind(|r| r.kind == "session");
         // Crash reports from before this game are old news.
-        let log = self.diagnose_since(dir, profile, None, latest.as_ref().map(|r| r.started_ms))?;
+        let log = self.diagnose_since(dir, profile, None, latest.as_ref().map(|r| r.started_ms), false)?;
         let Some(latest) = latest else {
             if file.is_none() {
                 return Ok(runtime::Report::from_log(log));
@@ -567,9 +737,9 @@ impl Launcher {
 
     /// The same for an instance folder of another launcher: its log and crash report.
     pub fn runtime_report_path(&self, inst: &Path) -> runtime::Report {
-        let crash = diagnose::newest_crash_report(inst, None);
-        let text = crash.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
-        runtime::Report::from_log(diagnose::analyze(&diagnose::latest_log(inst), crash.as_deref().zip(text.as_deref()), None))
+        let crash = diagnose::crash_of_latest_log(inst);
+        let run = diagnose::Run { instance: Some(inst), crash: crash.as_deref(), ..Default::default() };
+        runtime::Report::from_log(diagnose::of_run(&diagnose::latest_log(inst), run))
     }
 
     async fn runtime_report_at(&self, inst: PathBuf, g: Arc<graph::Graph>, file: Option<&str>) -> Result<runtime::Report> {
@@ -645,360 +815,18 @@ impl Launcher {
         Ok(runtime::compare(before.as_ref(), &now, &g))
     }
 
-    // ------------------------------------------------------------------ sessions
-
-    /// All sessions known to any mcpack process: in-memory ones plus the on-disk registry
-    /// (sessions launched by another process, e.g. an MCP server, show up here too).
-    pub fn sessions(&self) -> Vec<SessionStatus> {
-        let mut v: Vec<SessionStatus> = self.sessions.lock().expect("sessions").values().map(|s| s.status()).collect();
-        let known: std::collections::HashSet<String> = v.iter().map(|s| s.id.clone()).collect();
-        for rec in registry::list_sessions(&self.ctx.paths) {
-            if !known.contains(&rec.id) {
-                v.push(status_from_record(&rec));
-            }
-        }
-        v.sort_by_key(|s| s.started_ms);
-        v
-    }
-
-    /// Status of any session (local or from another process).
-    pub fn session_status(&self, id: &str) -> Result<SessionStatus> {
-        match self.session_ref(id)? {
-            SessionRef::Local(s) => Ok(s.status()),
-            SessionRef::Remote(r) => Ok(status_from_record(&r)),
-        }
-    }
-
-    pub(crate) fn session_ref(&self, id: &str) -> Result<SessionRef> {
-        if let Some(s) = self.sessions.lock().expect("sessions").get(id).cloned() {
-            return Ok(SessionRef::Local(s));
-        }
-        registry::read_session(&self.ctx.paths, id)
-            .map(SessionRef::Remote)
-            .ok_or_else(|| Error::NotFound(format!("session '{id}'")))
-    }
-
-    pub fn session(&self, id: &str) -> Result<Arc<Session>> {
-        self.sessions
-            .lock()
-            .expect("sessions")
-            .get(id)
-            .cloned()
-            .ok_or_else(|| Error::NotFound(format!("session '{id}'")))
-    }
-
-    /// Running session for a pack profile.
-    pub fn find_session(&self, dir: &Path, profile: &str) -> Option<Arc<Session>> {
-        let dir = Self::norm(dir);
-        self.sessions
-            .lock()
-            .expect("sessions")
-            .values()
-            .filter(|s| s.pack_dir == dir && s.profile == profile && s.running())
-            .max_by_key(|s| s.started_ms)
-            .cloned()
-    }
-
-    /// Resolve a session id by id, or by (pack, profile), or the newest running session.
-    /// Considers sessions owned by other mcpack processes too.
-    pub fn pick_session(&self, id: Option<&str>, pack: Option<&Path>, profile: Option<&str>) -> Result<String> {
-        if let Some(id) = id {
-            self.session_ref(id)?;
-            return Ok(id.to_string());
-        }
-        let running: Vec<SessionStatus> = self.sessions().into_iter().filter(|s| s.running).collect();
-        let candidates: Vec<&SessionStatus> = match pack {
-            Some(p) => {
-                let dir = Self::norm(p).display().to_string();
-                // Without an explicit profile, any running profile of the pack matches.
-                running.iter().filter(|s| s.pack_dir == dir && profile.is_none_or(|pr| s.profile == pr)).collect()
-            }
-            None => running.iter().collect(),
-        };
-        candidates.iter().max_by_key(|s| s.started_ms).map(|s| s.id.clone()).ok_or_else(|| {
-            Error::NotFound(match pack {
-                Some(p) => format!("no running session for {} ({})", p.display(), profile.unwrap_or("default")),
-                None => "no running session".into(),
-            })
-        })
-    }
-
-    pub async fn launch(&self, dir: &Path, opts: LaunchOptions) -> Result<LaunchResult> {
-        let dir = Self::norm(dir);
-        let _g = self.lock_pack(&dir).await;
-        self.launch_inner(&dir, opts).await
-    }
-
-    pub(crate) async fn launch_inner(&self, dir: &Path, opts: LaunchOptions) -> Result<LaunchResult> {
-        let profile = opts.profile.clone().unwrap_or_else(|| pack::DEFAULT_PROFILE.to_string());
-        if let Some(s) = self.find_session(dir, &profile) {
-            return Err(Error::Launch(format!(
-                "profile '{profile}' is already running as session {} (stop or restart it)",
-                s.id
-            )));
-        }
-        let ev = self.ctx.events.clone();
-        let pack_s = dir.display().to_string();
-        let prog = |phase: &str, f: Option<f64>, d: String| ev.progress_profile(Some(&pack_s), Some(&profile), None, phase, f, d);
-        prog("resolve", Some(0.0), "resolving pack".into());
-        let pack = Pack::load(dir)?;
-        let (lock, _) = self.ensure_lock(&pack).await?;
-        prog("resolve", Some(1.0), format!("{} entries locked", lock.entries.len()));
-        prog("download", None, "syncing pack content".into());
-        let sync = instance::sync(&self.ctx, &pack, &lock, &profile, opts.agent, false).await?;
-        if !sync.errors.is_empty() {
-            return Err(Error::Launch(format!("sync failed: {}", sync.errors.join("; "))));
-        }
-        let eff = pack.effective(&profile)?;
-        let (inst, summary) =
-            install::install(&self.ctx, &eff.minecraft, lock.loader, &lock.loader_version, eff.jvm.java.as_deref(), &prog).await?;
-        let username = opts
-            .username
-            .clone()
-            .or_else(|| eff.username.clone())
-            .unwrap_or_else(|| self.ctx.cfg().username);
-        let mut params = launch::args::LaunchParams {
-            uuid: util::offline_uuid(&username),
-            username,
-            game_dir: paths::instance_dir(dir, &profile),
-            max_memory: eff.jvm.memory.clone(),
-            min_memory: eff.jvm.min_memory.clone(),
-            extra_jvm: eff.jvm.args.iter().chain(opts.extra_jvm_args.iter()).cloned().collect(),
-            extra_game: eff.jvm.game_args.iter().chain(opts.extra_game_args.iter()).cloned().collect(),
-            width: eff.jvm.width,
-            height: eff.jvm.height,
-            quick_play_world: opts.world.clone(),
-        };
-        let mut sync = sync;
-        let agent = if sync.agent { self.agent_args(&inst, &params.game_dir.clone(), &mut params.extra_jvm, &mut sync.warnings).await? } else { None };
-        let hotswap = if pack.file.dev.hotswap {
-            match hotswap::endpoint_for(&inst.java) {
-                Ok(h) => Some(h),
-                Err(why) => {
-                    sync.warnings.push(format!("hot-swap unavailable: {why}"));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        install::link_legacy_resources(&inst, &params.game_dir)?;
-        prog("launch", None, "starting the game".into());
-        let session = launch::spawn(
-            &inst,
-            &params,
-            &self.ctx.platform,
-            dir,
-            &profile,
-            agent,
-            opts,
-            &eff.minecraft,
-            self.ctx.events.clone(),
-            self.ctx.paths.clone(),
-            hotswap,
-        )?;
-        self.sessions.lock().expect("sessions").insert(session.id.clone(), session.clone());
-        if session.agent.is_some() {
-            ev.progress_profile(Some(&pack_s), Some(&profile), Some(&session.id), "agent", None, "waiting for the in-game agent");
-        }
-        Ok(LaunchResult { session: session.status(), sync, install: summary })
-    }
-
-    /// Agent JVM arguments for this game, or `None` (with a warning) when it cannot be used.
-    async fn agent_args(&self, inst: &install::GameInstall, game_dir: &Path, jvm: &mut Vec<String>, warnings: &mut Vec<String>) -> Result<Option<AgentEndpoint>> {
-        let Some(jar) = agent::jar(&self.ctx.paths.agent_dir())? else {
-            warnings.push("this mcpack build has no agent jar; in-game automation disabled".into());
-            return Ok(None);
-        };
-        let support = match agent::mappings::prepare(&self.ctx, inst).await {
-            Ok(s) => s,
-            Err(e) => agent::AgentSupport::Unsupported(format!("agent name mappings unavailable: {e}")),
-        };
-        if let agent::AgentSupport::Unsupported(why) = &support {
-            warnings.push(format!("{why}; in-game automation disabled"));
-            return Ok(None);
-        }
-        jvm.extend(agent::jvm_args(&jar, &support, &inst.minecraft, inst.loader));
-        jvm.push(format!("-Dmcpack.agent.record={}", runtime::recordings_dir(game_dir).display()));
-        Ok(Some(AgentEndpoint::new()?))
-    }
-
-    /// Stop a session: graceful (agent `exit`) first, then kill after `grace`.
-    /// Works for sessions owned by other mcpack processes too.
-    pub async fn stop(&self, id: &str, grace: Duration) -> Result<SessionStatus> {
-        let s = match self.session_ref(id)? {
-            SessionRef::Local(s) => s,
-            SessionRef::Remote(rec) => return self.stop_remote(rec, grace).await,
-        };
-        if !s.running() {
-            return Ok(s.status());
-        }
-        s.mark_stop_requested();
-        let mut graceful = false;
-        if let Some(a) = &s.agent {
-            graceful = a.call("exit", serde_json::json!({}), Duration::from_secs(5)).await.is_ok();
-        }
-        if !graceful || s.wait_exit(grace).await.is_none() {
-            s.kill();
-            s.wait_exit(Duration::from_secs(15)).await;
-        }
-        Ok(s.status())
-    }
-
-    async fn stop_remote(&self, mut rec: registry::SessionRecord, grace: Duration) -> Result<SessionStatus> {
-        if rec.exit.is_none() && registry::pid_alive(rec.pid) {
-            let mut graceful = false;
-            if let Some(a) = &rec.agent {
-                graceful = a.call("exit", serde_json::json!({}), Duration::from_secs(5)).await.is_ok();
-            }
-            let deadline = std::time::Instant::now() + if graceful { grace } else { Duration::ZERO };
-            while std::time::Instant::now() < deadline && registry::pid_alive(rec.pid) {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            if let Some(pid) = rec.pid.filter(|_| registry::pid_alive(rec.pid)) {
-                registry::kill_pid(pid);
-            }
-        }
-        // The owning process normally records the exit; do it ourselves if it is gone.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        if let Some(r) = registry::read_session(&self.ctx.paths, &rec.id) {
-            rec = r;
-        }
-        if rec.exit.is_none() && !registry::pid_alive(Some(rec.owner_pid)) {
-            rec.exit = Some(launch::ExitInfo { code: None, at_ms: util::now_millis(), crashed: false, crash_report: None, requested: true });
-            registry::write_session(&self.ctx.paths, &rec)?;
-        }
-        Ok(status_from_record(&rec))
-    }
-
-    /// Stop and relaunch with the same options (re-syncing first). Rejoins the current world if any.
-    pub async fn restart(&self, id: &str) -> Result<LaunchResult> {
-        match self.session_ref(id)? {
-            SessionRef::Local(s) => {
-                let dir = s.pack_dir.clone();
-                let _g = self.lock_pack(&dir).await;
-                self.restart_inner(&s).await
-            }
-            SessionRef::Remote(rec) => {
-                let mut opts = rec.options.clone();
-                if let Some(a) = &rec.agent {
-                    if let Ok(st) = a.call("status", serde_json::json!({}), Duration::from_secs(3)).await {
-                        if st.get("in_world").and_then(|v| v.as_bool()) == Some(true) {
-                            opts.world = st.get("level_id").and_then(|v| v.as_str()).map(str::to_string);
-                        }
-                    }
-                }
-                let dir = PathBuf::from(&rec.pack_dir);
-                self.stop_remote(rec, Duration::from_secs(20)).await?;
-                let _g = self.lock_pack(&dir).await;
-                self.launch_inner(&dir, opts).await
-            }
-        }
-    }
-
-    pub(crate) async fn restart_inner(&self, s: &Arc<Session>) -> Result<LaunchResult> {
-        let mut opts = s.options.clone();
-        if let Some(a) = &s.agent {
-            if let Ok(st) = a.call("status", serde_json::json!({}), Duration::from_secs(3)).await {
-                if st.get("in_world").and_then(|v| v.as_bool()) == Some(true) {
-                    if let Some(level) = st.get("level_id").and_then(|v| v.as_str()) {
-                        opts.world = Some(level.to_string());
-                    }
-                }
-            }
-        }
-        self.stop(&s.id, Duration::from_secs(20)).await?;
-        self.launch_inner(&s.pack_dir, opts).await
-    }
-
-    pub fn logs(&self, id: &str, since: Option<u64>, tail: Option<usize>, grep: Option<&str>) -> Result<LogsResult> {
-        let re = match grep {
-            Some(g) if !g.is_empty() => Some(regex::Regex::new(g).map_err(|e| Error::Invalid(format!("bad grep regex: {e}")))?),
-            _ => None,
-        };
-        match self.session_ref(id)? {
-            SessionRef::Local(s) => {
-                let lines = s.logs(since, tail, re.as_ref());
-                Ok(LogsResult { session: s.id.clone(), running: s.running(), next_seq: s.status().log_lines, lines })
-            }
-            SessionRef::Remote(rec) => {
-                let all = registry::read_log_file(Path::new(&rec.log_path));
-                let next_seq = all.len() as u64;
-                let mut lines: Vec<launch::LogLine> = all
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, text)| launch::LogLine { seq: i as u64, text })
-                    .filter(|l| since.is_none_or(|s| l.seq >= s))
-                    .filter(|l| re.as_ref().is_none_or(|r| r.is_match(&l.text)))
-                    .collect();
-                if let Some(n) = tail {
-                    if lines.len() > n {
-                        lines = lines.split_off(lines.len() - n);
-                    }
-                }
-                let running = status_from_record(&rec).running;
-                Ok(LogsResult { session: rec.id, running, next_seq, lines })
-            }
-        }
-    }
-
-    /// Call the in-game agent directly (works across processes).
-    pub async fn agent_call(&self, id: &str, method: &str, params: serde_json::Value, timeout: Duration) -> Result<serde_json::Value> {
-        let (agent, running) = match self.session_ref(id)? {
-            SessionRef::Local(s) => (s.agent.clone(), s.running()),
-            SessionRef::Remote(r) => {
-                let running = status_from_record(&r).running;
-                (r.agent, running)
-            }
-        };
-        let a = agent.ok_or_else(|| {
-            Error::Agent("this session has no agent (vanilla pack, agent disabled, or unsupported Minecraft version)".into())
-        })?;
-        if !running {
-            return Err(Error::Agent("session is not running".into()));
-        }
-        a.call(method, params, timeout).await
-    }
-
     /// Subscribe to push events (logs, session state, progress, activity, watch).
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<events::Event> {
         self.ctx.events.subscribe()
-    }
-
-    // ------------------------------------------------------------------ diagnose
-
-    /// Diagnose the latest run of a profile (or a specific session).
-    pub fn diagnose(&self, dir: &Path, profile: &str, session: Option<&str>) -> Result<Diagnosis> {
-        self.diagnose_since(dir, profile, session, None)
-    }
-
-    /// `started`: when the game behind the latest log began, if known from elsewhere.
-    fn diagnose_since(&self, dir: &Path, profile: &str, session: Option<&str>, started: Option<u64>) -> Result<Diagnosis> {
-        let dir = Self::norm(dir);
-        let inst = paths::instance_dir(&dir, profile);
-        let (log, since, code) = match session {
-            Some(id) => {
-                let s = self.session(id)?;
-                let exit = s.exit();
-                (s.all_log_text(), Some(s.started_ms), exit.and_then(|e| e.code))
-            }
-            None => match self.sessions.lock().expect("sessions").values().filter(|s| s.pack_dir == dir && s.profile == profile).max_by_key(|s| s.started_ms) {
-                Some(s) => (s.all_log_text(), Some(s.started_ms), s.exit().and_then(|e| e.code)),
-                None => (diagnose::latest_log(&inst), started, None),
-            },
-        };
-        let crash = diagnose::newest_crash_report(&inst, since);
-        let crash_text = crash.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
-        Ok(diagnose::analyze(&log, crash.as_deref().zip(crash_text.as_deref()), code))
     }
 
     // ------------------------------------------------------------------ discovery
 
     pub async fn search(&self, source: Source, query: &str, filters: SearchFilters) -> Result<Vec<SearchHit>> {
         match source {
-            Source::Modrinth => Modrinth::new(self.ctx.http.clone()).search(query, &filters).await,
+            Source::Modrinth => Modrinth::new(self.ctx.http.clone(), &self.ctx.cfg()).search(query, &filters).await,
             Source::Curseforge => {
-                CurseForge::new(self.ctx.http.clone(), self.ctx.cfg().curseforge_api_key)?.search(query, &filters).await
+                CurseForge::new(self.ctx.http.clone(), &self.ctx.cfg())?.search(query, &filters).await
             }
             other => Err(Error::Invalid(format!("cannot search source '{}'", other.as_str()))),
         }
@@ -1006,9 +834,9 @@ impl Launcher {
 
     pub async fn mod_versions(&self, source: Source, id: &str, minecraft: Option<&str>, loader: Option<LoaderKind>) -> Result<Vec<VersionSummary>> {
         match source {
-            Source::Modrinth => Modrinth::new(self.ctx.http.clone()).list_versions(id, minecraft, loader).await,
+            Source::Modrinth => Modrinth::new(self.ctx.http.clone(), &self.ctx.cfg()).list_versions(id, minecraft, loader).await,
             Source::Curseforge => {
-                CurseForge::new(self.ctx.http.clone(), self.ctx.cfg().curseforge_api_key)?
+                CurseForge::new(self.ctx.http.clone(), &self.ctx.cfg())?
                     .list_versions(id, minecraft, loader)
                     .await
             }
@@ -1031,46 +859,47 @@ impl Launcher {
 
     /// Persist a global config value (applies immediately).
     pub fn config_set(&self, key: &str, value: &str) -> Result<GlobalConfig> {
-        let mut c = GlobalConfig::load(&self.ctx.paths)?;
+        // Not the merged settings: a key given by environment variable must not end up in the file.
+        let mut c = GlobalConfig::load_to_edit(&self.ctx.paths)?;
+        let value = value.trim();
         match key {
             "curseforge_api_key" if matches!(value, "<set>" | "<built-in>" | "<redacted>") => {}
-            "curseforge_api_key" => c.curseforge_api_key = Some(value.to_string()).filter(|v| !v.is_empty()),
+            // Often pasted with the quotes around it.
+            "curseforge_api_key" => c.curseforge_api_key = Some(value.trim_matches(['"', '\'']).trim().to_string()).filter(|v| !v.is_empty()),
+            "curseforge_api" => c.curseforge_api = Some(value.to_string()).filter(|v| !v.is_empty()),
+            "modrinth_api" => c.modrinth_api = Some(value.to_string()).filter(|v| !v.is_empty()),
+            "username" if value.is_empty() || value.encode_utf16().count() > launch::args::MAX_NAME => {
+                return Err(Error::Invalid(format!("a player name has 1 to {} characters", launch::args::MAX_NAME)));
+            }
             "username" => c.username = value.to_string(),
             "java_path" => c.java_path = Some(value.to_string()).filter(|v| !v.is_empty()),
             "download_concurrency" => {
-                c.download_concurrency = value.parse().map_err(|_| Error::Invalid("download_concurrency must be a number".into()))?
+                let n = value.parse().ok().filter(|n| (1..=64).contains(n));
+                c.download_concurrency = n.ok_or_else(|| Error::Invalid("download_concurrency must be a number from 1 to 64".into()))?
             }
             other => return Err(Error::Invalid(format!("unknown config key '{other}'"))),
         }
         c.save(&self.ctx.paths)?;
-        *self.ctx.config.write().expect("config lock") = GlobalConfig::load(&self.ctx.paths)?;
+        *self.ctx.config.write().expect("config lock") = GlobalConfig::load(&self.ctx.paths);
         Ok(c)
     }
 }
 
-pub(crate) enum SessionRef {
-    Local(Arc<Session>),
-    Remote(registry::SessionRecord),
+/// See [`LockFile::names_of`]; also for packs that were never resolved.
+fn names_of(dir: &Path, ident: &str) -> Result<Vec<String>> {
+    Ok(LockFile::load(dir)?.map_or_else(|| vec![ident.to_string()], |l| l.names_of(ident)))
 }
 
-fn status_from_record(r: &registry::SessionRecord) -> SessionStatus {
-    let running = r.exit.is_none() && registry::pid_alive(r.pid);
-    SessionStatus {
-        id: r.id.clone(),
-        pack_dir: r.pack_dir.clone(),
-        profile: r.profile.clone(),
-        minecraft: r.minecraft.clone(),
-        instance_dir: r.instance_dir.clone(),
-        pid: r.pid,
-        started_ms: r.started_ms,
-        running,
-        exit: r.exit.clone().or_else(|| {
-            (!running).then(|| launch::ExitInfo { code: None, at_ms: 0, crashed: false, crash_report: None, requested: false })
-        }),
-        agent_port: r.agent.as_ref().map(|a| a.port),
-        // Hot-swap is driven by the process that launched the game.
-        hotswap_port: None,
-        ready_after_ms: r.ready_after_ms,
-        log_lines: registry::read_log_file(Path::new(&r.log_path)).len() as u64,
-    }
+/// Which entries of pack.toml `ident` means: a name, or the key of a lock entry.
+fn meant(dir: &Path, ident: &str) -> Result<impl Fn(&ModSpec) -> bool> {
+    let names = names_of(dir, ident)?;
+    let pack = Pack::load(dir)?;
+    let exactly: Vec<ModSpec> = match LockFile::load(dir)?.as_ref().and_then(|l| l.asked_for(ident)) {
+        Some(asked) => pack.all_specs().into_iter().filter(|s| asked(s)).collect(),
+        None => Vec::new(),
+    };
+    Ok(move |spec: &ModSpec| match exactly.is_empty() {
+        true => names.iter().any(|n| spec.matches(n)),
+        false => exactly.contains(spec),
+    })
 }

@@ -3,6 +3,7 @@ import { nativeBackend } from "./native";
 import type { Backend } from "./types";
 
 export * from "./insight";
+export * from "./log";
 export * from "./types";
 
 /** Running inside the Tauri shell (as opposed to a plain browser tab)? */

@@ -21,6 +21,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::http::DownloadItem;
 use crate::install::GameInstall;
 use crate::meta::loader::LoaderKind;
+use crate::meta::{mc_at_least, mc_version_parts};
 use crate::util;
 use crate::Ctx;
 
@@ -37,15 +38,6 @@ pub enum AgentSupport {
     Unsupported(String),
 }
 
-/// `1.20.4` → `[1, 20, 4]`; `26.1` → `[26, 1]`; snapshots and odd ids → `None`.
-pub fn mc_version_parts(mc: &str) -> Option<Vec<u32>> {
-    mc.split('.').map(|p| p.parse().ok()).collect()
-}
-
-fn mc_cmp(mc: &str, other: &str) -> Option<std::cmp::Ordering> {
-    Some(mc_version_parts(mc)?.cmp(&mc_version_parts(other)?))
-}
-
 /// Unobfuscated releases (year-based versions, 26.1+).
 fn unobfuscated(mc: &str) -> bool {
     mc_version_parts(mc).is_some_and(|p| p.first().is_some_and(|m| *m >= 25))
@@ -54,8 +46,8 @@ fn unobfuscated(mc: &str) -> bool {
 /// Does this Forge-like runtime use SRG member names (versus Mojang names)?
 fn forge_srg_runtime(kind: LoaderKind, mc: &str) -> bool {
     match kind {
-        LoaderKind::Forge => mc_cmp(mc, "1.20.6").is_some_and(|o| o.is_lt()),
-        LoaderKind::NeoForge => mc_cmp(mc, "1.20.5").is_some_and(|o| o.is_lt()),
+        LoaderKind::Forge => !mc_at_least(mc, "1.20.6"),
+        LoaderKind::NeoForge => !mc_at_least(mc, "1.20.5"),
         _ => false,
     }
 }
@@ -368,6 +360,7 @@ c\tevi\tnet/minecraft/class_310\n\
         assert!(forge_srg_runtime(LoaderKind::NeoForge, "1.20.4"));
         assert!(!forge_srg_runtime(LoaderKind::NeoForge, "1.21.1"));
         assert!(unobfuscated("26.1"));
+        assert!(unobfuscated("26.2-snapshot-1"));
         assert!(!unobfuscated("1.21.11"));
     }
 }

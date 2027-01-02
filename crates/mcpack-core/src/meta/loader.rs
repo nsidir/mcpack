@@ -249,7 +249,17 @@ pub async fn resolve_loader_version(http: &Http, kind: LoaderKind, mc: &str, spe
     if kind == LoaderKind::Vanilla {
         return Ok(String::new());
     }
-    let versions = loader_versions(http, kind, mc).await?;
+    let latest = spec.is_empty() || matches!(spec, "latest" | "stable" | "recommended" | "newest");
+    let versions = match loader_versions(http, kind, mc).await {
+        Ok(v) => v,
+        // The list cannot be read, but an exact version needs none: whether it exists shows when its
+        // files are downloaded, if they are not here already.
+        Err(e) if !latest && !matches!(e, Error::NotFound(_)) => {
+            tracing::warn!("the list of {} versions cannot be read ({e}); taking {spec} as it is", kind.display());
+            return Ok(spec.strip_prefix(&format!("{mc}-")).unwrap_or(spec).to_string());
+        }
+        Err(e) => return Err(e),
+    };
     if spec.is_empty() || spec == "latest" || spec == "stable" || spec == "recommended" {
         return versions
             .iter()

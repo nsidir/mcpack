@@ -3,7 +3,7 @@
 
 import { type FormEvent, useEffect, useState } from "react";
 import { ExternalLink, FolderOpen, LoaderCircle, Plus, Trash2 } from "lucide-react";
-import { backend, type ContentKind, type ContentRef, type Pack, type VersionSummary } from "../api";
+import { backend, type ContentKind, type ContentRef, LOADER_LABEL, type Pack, type VersionSummary } from "../api";
 import { deletePack, isActive, isManaged, openUrl, pageUrl, usePack, useStore } from "../store";
 import { Badge, Button, Modal } from "./ui";
 
@@ -49,7 +49,7 @@ export function VersionList({
   if (versions.length === 0)
     return (
       <div className="versions-note">
-        No versions for Minecraft {pack.minecraft} ({pack.loader}).
+        No versions for Minecraft {pack.minecraft} ({LOADER_LABEL[pack.loader]}).
       </div>
     );
 
@@ -115,6 +115,7 @@ export function VersionDialog() {
         <div className="row">
           <span className="muted">
             Installed: <span className="mono">{entry.version}</span>
+            {entry.pinned && " · set in the pack, updates leave it alone"}
           </span>
           <span className="grow" />
           {url && (
@@ -147,7 +148,7 @@ export function VersionDialog() {
         <Button
           disabled={busy}
           title="Remove the pinned version and follow the newest compatible one"
-          onClick={() => void apply(backend.updateContent(pack.id, entry.slug), `${entry.name} follows the latest version`)}
+          onClick={() => void apply(backend.updateContent(pack.id, [entry.key]), `${entry.name} follows the latest version`)}
         >
           {busy && <LoaderCircle size={13} className="spin" />}
           Use latest compatible
@@ -192,7 +193,7 @@ export function CustomContentForm({ pack, kind }: { pack: Pack; kind: ContentKin
             <input
               id="cc-path"
               className="input grow mono"
-              placeholder="C:\path\to\my-mod.jar"
+              placeholder="my-mod-1.0.jar"
               value={path}
               disabled={!!url.trim()}
               onChange={(e) => setPath(e.target.value)}
@@ -263,7 +264,7 @@ export function DeletePackDialog() {
             The pack is removed from the launcher.{" "}
             {withFiles ? "Its folder is deleted too. This cannot be undone." : "Its folder and files stay on disk."}
           </p>
-          <label className={`check ${managed ? "" : "disabled"}`}>
+          <label className={`check risky ${managed ? "" : "disabled"}`}>
             <input type="checkbox" checked={withFiles} disabled={!managed} onChange={(e) => setFiles(e.target.checked)} />
             <span>
               Also delete the pack folder

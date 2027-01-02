@@ -1,5 +1,6 @@
 //! Format-preserving edits to `pack.toml` (comments and layout survive).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
@@ -26,8 +27,9 @@ name = {name}
 minecraft = {mc}
 loader = {{ kind = "{kind}", version = {lv} }}
 
-[jvm]
-memory = "4G"
+# Without a size, mcpack gives the game as much memory as its mods need and this computer has:
+# [jvm]
+# memory = "4G"
 
 # options.txt values, e.g.:
 # [options]
@@ -169,6 +171,19 @@ impl PackEditor {
         let file: PackFile = toml::from_str(&text)?;
         let pack = Pack { dir: self.dir.clone(), file };
         pack.validate()?;
+        // What is wrong already must not keep anyone from changing something else.
+        let before: PackFile = std::fs::read_to_string(pack.path()).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
+        let mut old = BTreeMap::new();
+        before.each_jvm(|name, text| drop(old.insert(name, text.to_string())));
+        let mut bad = None;
+        pack.file.each_jvm(|name, text| {
+            if old.get(&name).is_none_or(|o| o != text) {
+                bad = bad.take().or(crate::launch::memory::setting(&name, text).err());
+            }
+        });
+        if let Some(e) = bad {
+            return Err(e);
+        }
         util::write_atomic(&self.dir.join(PACK_FILE), text.as_bytes())?;
         Ok(pack)
     }
@@ -178,11 +193,25 @@ impl PackEditor {
         if path.is_empty() {
             return Err(Error::Invalid("empty path".into()));
         }
+        let before = self.doc.clone();
         let item = match json_to_value(value)? {
             Value::InlineTable(t) if path.len() <= 3 => Item::Table(t.into_table()),
             other => Item::Value(other),
         };
-        set_in(self.doc.as_item_mut(), path, item)
+        set_in(self.doc.as_item_mut(), path, item)?;
+        // `pack.version = 2`: a number where pack.toml wants text, which is what was meant.
+        if (value.is_number() || value.is_boolean()) && !self.is_readable() {
+            let typed = std::mem::replace(&mut self.doc, before);
+            set_in(self.doc.as_item_mut(), path, Item::Value(Value::from(value.to_string())))?;
+            if !self.is_readable() {
+                self.doc = typed;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_readable(&self) -> bool {
+        toml::from_str::<PackFile>(&self.doc.to_string()).is_ok()
     }
 
     /// Remove a value by path. Returns whether something was removed.
@@ -232,42 +261,62 @@ impl PackEditor {
             .ok_or_else(|| Error::Invalid("`mods` must be an array of tables".into()))
     }
 
-    /// Add (or replace an existing entry for the same project). Returns true if replaced.
-    pub fn add_mod(&mut self, profile: Option<&str>, spec: &ModSpec) -> Result<bool> {
-        let doc = toml_edit::ser::to_document(spec).map_err(|e| Error::Other(format!("serialize mod spec: {e}")))?;
-        let table = doc.as_table().clone();
-        let aot = self.mods_array(profile)?;
-        for i in 0..aot.len() {
-            let existing = aot.get(i).map(|t| t.to_string()).unwrap_or_default();
-            if let Ok(e) = toml::from_str::<ModSpec>(&existing) {
-                if e.source == spec.source && e.ident().eq_ignore_ascii_case(&spec.ident()) {
-                    if let Some(t) = aot.get_mut(i) {
-                        *t = table;
-                    }
-                    return Ok(true);
-                }
-            }
+    /// Add a mod, in place of an entry for the same project. Returns true if replaced.
+    /// `names`: others the project is known by (see [`LockFile::names_of`](super::lock::LockFile::names_of)).
+    pub fn add_mod(&mut self, profile: Option<&str>, spec: &ModSpec, names: &[String]) -> Result<bool> {
+        let same = |e: &ModSpec| e.source == spec.source && (e.ident().eq_ignore_ascii_case(&spec.ident()) || names.iter().any(|n| e.matches(n)));
+        if self.change_mod(profile, same, spec)? {
+            return Ok(true);
         }
-        aot.push(table);
+        let table = spec_table(spec)?;
+        self.mods_array(profile)?.push(table);
         Ok(false)
     }
 
-    /// Remove matching entries. Returns how many were removed.
-    pub fn remove_mod(&mut self, profile: Option<&str>, ident: &str) -> Result<usize> {
-        let aot = self.mods_array(profile)?;
-        let mut removed = 0;
-        let mut i = 0;
-        while i < aot.len() {
-            let text = aot.get(i).map(|t| t.to_string()).unwrap_or_default();
-            let hit = toml::from_str::<ModSpec>(&text).map(|m| m.matches(ident)).unwrap_or(false);
-            if hit {
-                aot.remove(i);
-                removed += 1;
-            } else {
-                i += 1;
-            }
+    /// Put `new` in the place of `old`. Returns false if there is no such entry.
+    pub fn replace_mod(&mut self, profile: Option<&str>, old: &ModSpec, new: &ModSpec) -> Result<bool> {
+        self.change_mod(profile, |e| e == old, new)
+    }
+
+    /// Change the first entry that `which` picks. Comments in and around it stay.
+    fn change_mod(&mut self, profile: Option<&str>, which: impl Fn(&ModSpec) -> bool, new: &ModSpec) -> Result<bool> {
+        let fresh = spec_table(new)?;
+        let Some(t) = self.mods_array(profile)?.iter_mut().find(|t| spec_of(t).is_some_and(|e| which(&e))) else { return Ok(false) };
+        t.retain(|k, _| fresh.contains_key(k));
+        for (k, item) in fresh.iter() {
+            set_in_table(t, k, item.clone());
         }
-        Ok(removed)
+        Ok(true)
+    }
+
+    /// Remove the entries that `which` picks. Returns how many were removed.
+    pub fn remove_mod(&mut self, profile: Option<&str>, which: impl Fn(&ModSpec) -> bool) -> Result<usize> {
+        let aot = self.mods_array(profile)?;
+        let before = aot.len();
+        aot.retain(|t| !spec_of(t).is_some_and(|e| which(&e)));
+        Ok(before - aot.len())
+    }
+}
+
+fn spec_table(spec: &ModSpec) -> Result<Table> {
+    let doc = toml_edit::ser::to_document(spec).map_err(|e| Error::Other(format!("serialize mod spec: {e}")))?;
+    Ok(doc.as_table().clone())
+}
+
+fn spec_of(t: &Table) -> Option<ModSpec> {
+    toml::from_str(&t.to_string()).ok()
+}
+
+/// Set a value and keep the comment behind the old one.
+fn set_in_table(t: &mut Table, key: &str, item: Item) {
+    match (t.get_mut(key), item) {
+        (Some(Item::Value(old)), Item::Value(mut new)) => {
+            *new.decor_mut() = old.decor().clone();
+            *old = new;
+        }
+        (_, item) => {
+            t.insert(key, item);
+        }
     }
 }
 
@@ -326,12 +375,27 @@ fn set_in(item: &mut Item, path: &[String], new: Item) -> Result<()> {
 fn set_in_tl(tl: &mut dyn TableLike, path: &[String], new: Item, inline: bool) -> Result<()> {
     let (head, rest) = path.split_first().expect("non-empty path");
     if rest.is_empty() {
-        let new = if inline {
+        let mut new = if inline {
             Item::Value(new.into_value().map_err(|_| Error::Invalid("invalid inline value".into()))?)
         } else {
             new
         };
-        tl.insert(head, new);
+        // In place: `insert` would drop the indentation and the comments above and behind the value.
+        if let Some(old) = tl.get_mut(head) {
+            match (&*old, &mut new) {
+                (Item::Value(o), Item::Value(n)) => *n.decor_mut() = o.decor().clone(),
+                (Item::Table(o), Item::Table(n)) => {
+                    *n.decor_mut() = o.decor().clone();
+                    if let Some(p) = o.position() {
+                        n.set_position(p);
+                    }
+                }
+                _ => {}
+            }
+            *old = new;
+        } else {
+            tl.insert(head, new);
+        }
         return Ok(());
     }
     if tl.get(head).is_none() {
@@ -411,6 +475,35 @@ mod tests {
     }
 
     #[test]
+    fn values_of_another_type_than_wanted() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), "demo", "1.21.1", LoaderKind::Fabric, "latest").unwrap();
+        let set = |path: &str, v: serde_json::Value| {
+            let mut ed = PackEditor::open(dir.path()).unwrap();
+            ed.set(&parse_path(path).unwrap(), &v).unwrap();
+            ed.save()
+        };
+        // Text that looks like a number, and the other way round.
+        assert_eq!(set("pack.version", serde_json::json!(2)).unwrap().file.pack.version.as_deref(), Some("2"));
+        assert_eq!(set("options.gamma", serde_json::json!(0.5)).unwrap().file.options["gamma"].as_float(), Some(0.5));
+        assert_eq!(set("jvm.width", serde_json::json!(800)).unwrap().file.jvm.width, Some(800));
+        assert!(set("jvm.width", serde_json::json!("wide")).is_err());
+        // What Java would not start with.
+        for (path, bad) in [("jvm.memory", "lots"), ("profiles.test.jvm.min_memory", "1M")] {
+            let e = set(path, serde_json::json!(bad)).unwrap_err().to_string();
+            assert!(e.contains(path) && e.contains(bad), "{e}");
+        }
+        set("jvm.memory", serde_json::json!("4 GB")).unwrap();
+        // An old mistake stays possible to repair step by step.
+        let file = dir.path().join(PACK_FILE);
+        let text = std::fs::read_to_string(&file).unwrap().replace("4 GB", "4 bananas");
+        std::fs::write(&file, text).unwrap();
+        set("pack.version", serde_json::json!("3")).unwrap();
+        assert!(set("jvm.memory", serde_json::json!("5 bananas")).is_err());
+        set("jvm.memory", serde_json::json!("5G")).unwrap();
+    }
+
+    #[test]
     fn edit_roundtrip_preserves_comments() {
         let dir = tempfile::tempdir().unwrap();
         init(dir.path(), "demo", "1.21.1", LoaderKind::Fabric, "latest").unwrap();
@@ -418,10 +511,11 @@ mod tests {
         ed.set(&parse_path("jvm.memory").unwrap(), &serde_json::json!("6G")).unwrap();
         ed.set(&parse_path("profiles.test.options.renderDistance").unwrap(), &serde_json::json!(2)).unwrap();
         ed.set(&parse_path(r#"config."config/x.json".a.b"#).unwrap(), &serde_json::json!(true)).unwrap();
-        ed.add_mod(None, &ModSpec { id: Some("sodium".into()), ..Default::default() }).unwrap();
-        ed.add_mod(Some("test"), &ModSpec { id: Some("modmenu".into()), ..Default::default() }).unwrap();
+        let sodium = vec!["modrinth:sodium".to_string()];
+        ed.add_mod(None, &ModSpec { id: Some("sodium".into()), ..Default::default() }, &sodium).unwrap();
+        ed.add_mod(Some("test"), &ModSpec { id: Some("modmenu".into()), ..Default::default() }, &["modmenu".into()]).unwrap();
         let replaced = ed
-            .add_mod(None, &ModSpec { id: Some("sodium".into()), version: Some("0.6.0".into()), ..Default::default() })
+            .add_mod(None, &ModSpec { id: Some("sodium".into()), version: Some("0.6.0".into()), ..Default::default() }, &sodium)
             .unwrap();
         assert!(replaced);
         let pack = ed.save().unwrap();
@@ -437,7 +531,7 @@ mod tests {
         assert!(pack.file.config["config/x.json"]["a"]["b"].as_bool().unwrap());
 
         let mut ed = PackEditor::open(dir.path()).unwrap();
-        assert_eq!(ed.remove_mod(None, "sodium").unwrap(), 1);
+        assert_eq!(ed.remove_mod(None, |s| s.matches("sodium")).unwrap(), 1);
         assert!(ed.unset(&parse_path("jvm.memory").unwrap()).unwrap());
         let pack = ed.save().unwrap();
         assert!(pack.file.mods.is_empty());
@@ -445,11 +539,25 @@ mod tests {
     }
 
     #[test]
+    fn comments_around_a_changed_value_stay() {
+        let text = "[pack]\nname = \"t\"\nminecraft = \"1.20.1\"\n\n# Settings of the JVM\n[jvm]\n  # Enough for 75 mods\n  memory = \"4G\" # not less\n\n[options]\n# far\nrenderDistance = 12\n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(PACK_FILE), text).unwrap();
+        let mut ed = PackEditor::open(dir.path()).unwrap();
+        ed.set(&parse_path("jvm.memory").unwrap(), &serde_json::json!("6G")).unwrap();
+        ed.set(&parse_path("options.renderDistance").unwrap(), &serde_json::json!(8)).unwrap();
+        assert_eq!(ed.text(), text.replace("4G", "6G").replace("= 12", "= 8"));
+        // A whole table, too.
+        ed.set(&parse_path("jvm").unwrap(), &serde_json::json!({"memory": "3G"})).unwrap();
+        assert!(ed.text().contains("# Settings of the JVM\n[jvm]\nmemory = \"3G\"\n\n[options]\n# far"), "{}", ed.text());
+    }
+
+    #[test]
     fn invalid_edit_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         init(dir.path(), "demo", "1.21.1", LoaderKind::Fabric, "latest").unwrap();
         let mut ed = PackEditor::open(dir.path()).unwrap();
-        ed.set(&parse_path("pack.minecraft").unwrap(), &serde_json::json!(5)).unwrap();
+        ed.set(&parse_path("pack.minecraft").unwrap(), &serde_json::json!(["1.21.1"])).unwrap();
         assert!(ed.save().is_err());
         // File unchanged.
         assert!(Pack::load(dir.path()).is_ok());

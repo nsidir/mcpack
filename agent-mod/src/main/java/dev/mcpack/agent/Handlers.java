@@ -27,6 +27,9 @@ import java.util.function.Consumer;
 final class Handlers {
     private final Game g;
     private final Legacy legacy;
+    private final State state;
+    /** Counts the worlds entered by request: only the last one's questions are answered. */
+    private volatile int joins;
 
     private static long longOf(Map<String, Object> p, String key, long fallback) {
         Object v = p.get(key);
@@ -35,7 +38,8 @@ final class Handlers {
 
     Handlers(Game g) {
         this.g = g;
-        this.legacy = g.legacy() ? new Legacy(g) : null;
+        this.state = new State(g);
+        this.legacy = g.legacy() ? new Legacy(g, state) : null;
     }
 
     Object dispatch(String method, final Map<String, Object> p) throws Exception {
@@ -62,7 +66,7 @@ final class Handlers {
             case "screenshot":
                 return screenshot(p);
             case "join_world":
-                return joinWorld(str(p, "level_id", null));
+                return joinWorld(str(p, "level_id", null), Boolean.TRUE.equals(p.get("fresh")));
             case "leave_world":
                 return leaveWorld();
             case "exit":
@@ -137,23 +141,10 @@ final class Handlers {
     }
 
     private Map<String, Object> status() throws Exception {
-        if (g.mc() == null) {
-            Map<String, Object> o = new LinkedHashMap<String, Object>();
-            o.put("minecraft", System.getProperty("mcpack.agent.mc"));
-            o.put("loader", loaderName());
-            o.put("loading", true);
-            o.put("title_screen", false);
-            o.put("in_world", false);
-            o.put("starting", true);
-            return o;
-        }
-        return g.onClient(new Callable<Map<String, Object>>() {
+        return state.get(new State.Look() {
             @Override
-            public Map<String, Object> call() {
+            public void at(Map<String, Object> o) {
                 Object mc = g.requireMc();
-                Map<String, Object> o = new LinkedHashMap<String, Object>();
-                o.put("minecraft", System.getProperty("mcpack.agent.mc"));
-                o.put("loader", loaderName());
                 o.put("mods_loaded", modCount());
                 Object screen = screen(mc);
                 o.put("screen", screen == null ? null : g.namedClassOf(screen.getClass()));
@@ -211,7 +202,6 @@ final class Handlers {
                     }
                     o.put("health", g.call(player, "getHealth"));
                 }
-                return o;
             }
         });
     }
@@ -304,7 +294,7 @@ final class Handlers {
                 }
                 return null;
             }
-        }, 60);
+        }, Game.PATIENCE);
         Map<String, Object> o = new LinkedHashMap<String, Object>();
         synchronized (output) {
             o.put("output", new ArrayList<String>(output));
@@ -427,9 +417,9 @@ final class Handlers {
         final File dir = new File((File) g.get(mc, "gameDirectory"), "screenshots");
         final File target = new File(dir, name + ".png");
         final long started = System.currentTimeMillis();
-        g.onClient(new Callable<Object>() {
+        boolean named = g.onClient(new Callable<Boolean>() {
             @Override
-            public Object call() {
+            public Boolean call() {
                 Class<?> shots = g.cls("net.minecraft.client.Screenshot");
                 Object renderTarget = g.has(mc, "getMainRenderTarget", 0) ? g.call(mc, "getMainRenderTarget") : null;
                 Consumer<Object> done = new Consumer<Object>() {
@@ -456,14 +446,14 @@ final class Handlers {
                         else args[i] = null;
                     }
                     g.invoke(m, null, args);
-                    return null;
+                    return true;
                 }
                 // No named variant (26.x+): the F2 path, then rename the newest file.
                 for (Method m : g.methods(shots, "grab")) {
                     Class<?>[] ps = m.getParameterTypes();
                     if (ps.length == 2 && ps[0].isInstance(mc) && ps[1] == boolean.class) {
                         g.invoke(m, null, mc, false);
-                        return null;
+                        return false;
                     }
                 }
                 throw new AgentException("no usable Screenshot.grab in this version");
@@ -475,7 +465,7 @@ final class Handlers {
         while (System.currentTimeMillis() < end) {
             if (target.isFile() && target.length() > 0) {
                 found = target;
-            } else {
+            } else if (!named) {
                 File[] files = dir.listFiles();
                 if (files != null) {
                     for (File f : files) {
@@ -512,8 +502,9 @@ final class Handlers {
 
     // ------------------------------------------------------------------ worlds
 
-    private Map<String, Object> joinWorld(final String levelId) throws Exception {
+    private Map<String, Object> joinWorld(final String levelId, boolean fresh) throws Exception {
         final Object mc = g.requireMc();
+        state.joining();
         // Scheduled (not awaited): loading a world blocks the client thread until it is in.
         ((Executor) mc).execute(new Runnable() {
             @Override
@@ -542,40 +533,50 @@ final class Handlers {
                         g.call(mc, "selectLevel", levelId, levelId, null);
                     }
                 } catch (Throwable t) {
-                    Log.error("join_world " + levelId + " failed", t);
+                    state.joinFailed(levelId, t);
                 }
             }
         });
-        confirmUpgradePrompt(mc);
+        answerQuestions(mc, fresh);
         return ok();
     }
 
     /**
-     * Newer versions (26.x) ask before upgrading a world saved by an older version — mcpack writes
-     * new worlds in an old format — first "create a backup?" (BackupConfirmScreen), then "upgrade
-     * completed, join the world?" (a ConfirmScreen). While a join is in progress, answer them:
-     * load without a backup, then join.
+     * The game can have questions before it opens a world: whether to make a backup of one that an
+     * older version saved (mcpack writes new worlds in an old format), whether to join now that it
+     * is upgraded, whether experimental settings are fine. Whoever asked to enter the world has
+     * answered them. This ends when the world is there, or the player is back at the menu.
      */
-    private void confirmUpgradePrompt(final Object mc) {
+    private void answerQuestions(final Object mc, final boolean fresh) {
+        final int join = ++joins;
         Thread t = new Thread(new Runnable() {
+            private boolean underWay;
+
             @Override
             public void run() {
-                long end = System.currentTimeMillis() + 180000;
+                long end = System.currentTimeMillis() + 600000;
                 try {
-                    while (System.currentTimeMillis() < end) {
+                    while (System.currentTimeMillis() < end && joins == join && !state.failedToJoin()) {
                         Thread.sleep(400);
-                        Boolean inWorld = g.onClient(new Callable<Boolean>() {
-                            @Override
-                            public Boolean call() throws Exception {
-                                if (g.get(mc, "level") != null && g.get(mc, "player") != null) return true;
-                                answerPrompt(screen(mc));
-                                return false;
-                            }
-                        });
-                        if (Boolean.TRUE.equals(inWorld)) return;
+                        try {
+                            boolean over = g.onClient(new Callable<Boolean>() {
+                                @Override
+                                public Boolean call() throws Exception {
+                                    if (g.get(mc, "level") != null && g.get(mc, "player") != null) return true;
+                                    Object screen = screen(mc);
+                                    if (g.isInstance("net.minecraft.client.gui.screens.TitleScreen", screen)) return underWay;
+                                    underWay = true;
+                                    answer(screen, fresh);
+                                    return false;
+                                }
+                            }, 5000);
+                            if (over) return;
+                        } catch (AgentException.Busy e) {
+                            underWay = true;
+                        }
                     }
                 } catch (Throwable e) {
-                    Log.error("answering world prompts", e);
+                    Log.error("answering the questions about a world", e);
                 }
             }
         }, "mcpack-agent-join");
@@ -583,22 +584,29 @@ final class Handlers {
         t.start();
     }
 
-    /** Answer a world-upgrade prompt if {@code screen} is one. Runs on the client thread. */
-    private void answerPrompt(Object screen) throws Exception {
+    /** What a text says, whatever language the game is in: its key in the language files. */
+    private String key(Object component) {
+        if (component == null) return "";
+        // 1.19 and newer keep it in the contents; before that, the text itself has it.
+        Object of = g.has(component, "getContents", 0) ? g.call(component, "getContents") : component;
+        for (Object o : new Object[] {of, component}) {
+            if (o != null && g.has(o, "getKey", 0)) return String.valueOf(g.call(o, "getKey"));
+        }
+        return "";
+    }
+
+    /** Questions of a {@code ConfirmScreen} that stand between a world and its player. Never others: "delete this world?" looks the same. */
+    private static boolean isAboutOpening(String key) {
+        return key.equals("upgradeWorld.done") || key.matches("selectWorld\\.(warning|import_worldgen_settings)\\.(experimental|deprecated)\\.title");
+    }
+
+    /** Answer the question of {@code screen}, if it is one of those. Runs on the client thread. */
+    private void answer(Object screen, boolean fresh) throws Exception {
         if (screen == null) return;
         String name = g.namedClassOf(screen.getClass());
         boolean backup = name.endsWith("BackupConfirmScreen");
-        boolean confirm = name.endsWith(".ConfirmScreen");
+        boolean confirm = name.endsWith(".ConfirmScreen") && isAboutOpening(key(g.call(screen, "getTitle")));
         if (!backup && !confirm) return;
-        if (confirm) {
-            // Only the upgrade/join confirmation, not arbitrary questions.
-            String title = "";
-            try {
-                title = text(g.call(screen, "getTitle")).toLowerCase(java.util.Locale.ROOT);
-            } catch (RuntimeException ignored) {
-            }
-            if (!(title.contains("upgrad") || title.contains("world"))) return;
-        }
         for (Class<?> k = screen.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
             for (java.lang.reflect.Field f : k.getDeclaredFields()) {
                 Class<?> type = f.getType();
@@ -606,15 +614,15 @@ final class Handlers {
                 f.setAccessible(true);
                 Object cb = f.get(screen);
                 if (cb == null) continue;
-                // BackupConfirmScreen.Listener.proceed(backup=false, eraseCache=false);
-                // ConfirmScreen's BooleanConsumer.accept(true).
+                // BackupConfirmScreen.Listener.proceed(backup, eraseCache), ConfirmScreen's
+                // BooleanConsumer.accept(yes). Only a world made a moment ago needs no backup.
                 for (Method m : type.getMethods()) {
                     if (!java.lang.reflect.Modifier.isAbstract(m.getModifiers())) continue;
                     Class<?>[] ps = m.getParameterTypes();
                     if (ps.length == 0 || ps[0] != boolean.class) continue;
                     Object[] args = new Object[ps.length];
-                    for (int i = 0; i < ps.length; i++) args[i] = ps[i] == boolean.class ? (Boolean) (confirm && i == 0) : null;
-                    Log.info("answering " + name.substring(name.lastIndexOf('.') + 1) + " to join the world");
+                    for (int i = 0; i < ps.length; i++) args[i] = ps[i] == boolean.class ? (Boolean) (i == 0 && (confirm || !fresh)) : null;
+                    Log.info("answering " + name.substring(name.lastIndexOf('.') + 1) + " to join the world" + (backup && !fresh ? " (with a backup)" : ""));
                     g.invoke(m, cb, args);
                     return;
                 }

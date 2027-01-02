@@ -10,7 +10,8 @@ same operations work from the **desktop app**, the **`mcpack` CLI**, scripts, or
   plus dependencies that jars declare but Modrinth/CurseForge metadata misses.
 - **Error catching**: `check` validates every jar (missing deps, wrong Minecraft/Java version,
   incompatibilities, duplicates); `diagnose` turns crashes into structured problems;
-  `doctor` fixes what it can automatically and repeats until clean.
+  `doctor` fixes what it can automatically and repeats until clean, also after a crash; `repair`
+  replaces damaged files of the game, its loader, Java and the mods.
 - **Testing**: `smoke_test` launches the game, waits for the title screen, can create a world,
   run commands and take a screenshot, and returns pass/fail with a diagnosis.
 - **Hot reload**: edit the pack while the game runs — resource packs/datapacks reload live,
@@ -121,6 +122,26 @@ their old version until then.
 
 Files in `overrides/` (and `profiles/<name>/overrides/`) are copied into the instance.
 Instances live in `<pack>/run/<profile>`.
+
+## Importing modpacks
+
+`import_pack` reads `.mrpack` files and CurseForge zips, and says in `ready` and `todo` what is missing before the
+pack can be launched:
+
+- **CurseForge packs need an API key** (free: <https://console.curseforge.com>), unless the build has one built in.
+  Enter it in the app's settings, or with `mcpack call config_set key=curseforge_api_key value=…`.
+- **Files to download by hand**: some authors only allow downloads from their project page. Save those files in your
+  Downloads folder or in `<pack>/manual`; mcpack recognizes them by their hash. `launch allow_missing=true` starts without.
+
+Content keeps the file names its authors gave it, because Forge up to 1.12.2 loads core mods in that order.
+A `filename` in an entry of `pack.toml` changes the name.
+
+Without `jvm.memory`, mcpack chooses by the number of mods and the computer's memory.
+
+## Closing games
+
+`stop` asks the game to save and close, and waits for that as long as it works (up to five minutes). Before the
+game itself has started, `stop` cancels the launch.
 
 ## Mod graph
 

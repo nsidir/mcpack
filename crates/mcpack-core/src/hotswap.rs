@@ -57,10 +57,14 @@ pub fn endpoint_for(java: &Path) -> Result<HotswapEndpoint, String> {
     } else {
         ("lib", "lib", "so")
     };
+    // Java 8 on Linux has a folder for the processor in between; a JDK 8 keeps all of it in `jre`.
+    let roots = [home.join(dir), home.join("jre").join(dir)];
+    let below = roots.iter().filter_map(|r| std::fs::read_dir(r).ok()).flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
+    let places: Vec<PathBuf> = roots.iter().cloned().chain(below).collect();
     for lib in ["jdwp", "dt_socket"] {
-        let p = home.join(dir).join(format!("{prefix}{lib}.{ext}"));
-        if !p.exists() {
-            return Err(format!("the Java runtime at {} has no debug agent ({} is missing)", home.display(), p.display()));
+        let file = format!("{prefix}{lib}.{ext}");
+        if !places.iter().any(|p| p.join(&file).exists()) {
+            return Err(format!("the Java runtime at {} has no debug agent ({file} is missing)", home.display()));
         }
     }
     let port = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -155,7 +159,8 @@ fn read_jar(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
         if e.is_dir() {
             continue;
         }
-        let mut buf = Vec::with_capacity(e.size() as usize);
+        // Not the size the jar claims: a damaged one may claim anything.
+        let mut buf = Vec::new();
         e.read_to_end(&mut buf).map_err(|err| format!("{}: {}: {err}", path.display(), e.name()))?;
         out.insert(e.name().to_string(), buf);
     }
@@ -213,10 +218,8 @@ fn mixin_configs(entries: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
             }
         }
     }
-    if let Some(manifest) = text_of(entries, "META-INF/MANIFEST.MF") {
-        if let Some(v) = manifest.lines().find_map(|l| l.strip_prefix("MixinConfigs:")) {
-            out.extend(v.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()));
-        }
+    if let Some(v) = text_of(entries, "META-INF/MANIFEST.MF").and_then(|m| crate::check::manifest_value(&m, "MixinConfigs")) {
+        out.extend(v.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()));
     }
     out.sort();
     out.dedup();
@@ -406,8 +409,13 @@ impl Jdwp {
                 .await
                 .map_err(|_| JdwpError::Io("no reply from the debug agent".into()))??;
             let len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
-            let mut body = vec![0u8; len.saturating_sub(11)];
-            self.s.read_exact(&mut body).await?;
+            if !(11..64 << 20).contains(&len) {
+                return Err(JdwpError::Io("the answer makes no sense".into()));
+            }
+            let mut body = vec![0u8; len - 11];
+            tokio::time::timeout(REPLY_TIMEOUT, self.s.read_exact(&mut body))
+                .await
+                .map_err(|_| JdwpError::Io("the answer stopped halfway".into()))??;
             let rid = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
             // Skip event packets (e.g. VM start) and anything that is not our reply.
             if h[8] & 0x80 != 0 && rid == id {
@@ -474,6 +482,13 @@ mod tests {
     }
 
     const META: &[u8] = br#"{"schemaVersion":1,"id":"m","version":"1","mixins":["m.mixins.json"],"accessWidener":"m.accesswidener"}"#;
+    #[test]
+    fn mixin_lists_longer_than_a_line() {
+        let manifest: &[u8] = b"Manifest-Version: 1.0\r\nMixinConfigs: first.mixins.json,second.mix\r\n ins.json\r\nA: b\r\n";
+        let entries = BTreeMap::from([("META-INF/MANIFEST.MF".to_string(), manifest.to_vec())]);
+        assert_eq!(mixin_configs(&entries), ["first.mixins.json", "second.mixins.json"]);
+    }
+
     const MIXINS: &[u8] = br#"{"package":"com.example.mixin","refmap":"m-refmap.json","client":["TitleMixin"]}"#;
 
     #[test]

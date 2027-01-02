@@ -5,15 +5,15 @@
 //! running game may hold open); `dry_run = false` applies it.
 
 pub mod configpatch;
+mod files;
 pub mod options;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{IoContext, Result};
-use crate::http::DownloadItem;
+use crate::error::Result;
 use crate::pack::lock::{LockEntry, LockFile};
 use crate::pack::schema::{ConfigReload, ModKind, Source};
 use crate::pack::Pack;
@@ -21,6 +21,8 @@ use crate::paths::instance_dir;
 use crate::resolve::ManualDownload;
 use crate::util;
 use crate::Ctx;
+
+use files::{Hashes, ManualFiles, Stamp};
 
 const STATE_FILE: &str = ".mcpack/state.json";
 
@@ -31,6 +33,12 @@ struct InstanceState {
     /// Override files: relative path → sha1 of the source.
     overrides: BTreeMap<String, String>,
     launch_fp: String,
+    /// Fingerprint of the options the pack asked for.
+    #[serde(default)]
+    options_fp: String,
+    /// Hashes of the pack's own files, to read only the changed ones next time.
+    #[serde(default)]
+    hashed: BTreeMap<String, Stamp>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,6 +127,21 @@ pub fn agent_enabled(pack: &Pack, profile: &str, override_: Option<bool>) -> Res
     Ok(override_.unwrap_or(eff.agent))
 }
 
+/// Delete files that mcpack put into an instance and that are not what they were any more; the next sync
+/// brings them back. Returns their names.
+pub(crate) fn remove_damaged(inst: &Path) -> Result<Vec<String>> {
+    let state: Option<InstanceState> = std::fs::read(inst.join(STATE_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let mut names = Vec::new();
+    for (rel, sha1) in state.into_iter().flat_map(|s| s.files) {
+        let path = inst.join(&rel);
+        if path.is_file() && util::sha1_file(&path).ok().as_deref() != Some(sha1.as_str()) {
+            util::remove_if_exists(&path)?;
+            names.push(rel.rsplit('/').next().unwrap_or(&rel).to_string());
+        }
+    }
+    Ok(names)
+}
+
 struct Desired {
     rel: String,
     src: PathBuf,
@@ -172,45 +195,60 @@ pub async fn sync_opts(
         }
     }
 
-    // ---- 1. Content files ----
+    // ---- 1. What the pack wants ----
+    let mut hashes = Hashes::new(&pack.dir, state.hashed.clone());
+    let override_srcs = override_files(pack, profile)?;
+
     let entries = lock.closure(&eff.top_fingerprints());
-    let mut downloads = Vec::new();
-    for e in &entries {
-        if let (Some(url), Some(sha)) = (&e.url, &e.sha1) {
-            let dest = ctx.paths.stored_file(sha, &e.filename);
-            if !dest.exists() {
-                downloads.push(DownloadItem { url: url.clone(), dest, sha1: Some(sha.clone()), size: e.size });
-            }
-        }
-    }
-    if !downloads.is_empty() {
-        tracing::info!(count = downloads.len(), "downloading pack content");
-        ctx.http.download_all(downloads).await?;
-    }
+    let in_place: BTreeSet<&str> = state.files.iter().filter(|(rel, _)| inst.join(rel).exists()).map(|(_, sha)| sha.as_str()).collect();
+    files::fetch(ctx, pack, profile, &entries, &in_place).await?;
 
     let worlds = list_worlds(&inst);
     let mut desired: Vec<Desired> = Vec::new();
+    // Windows and macOS do not tell `A.jar` from `a.jar`.
+    let mut taken: HashMap<String, String> = HashMap::new();
+    let mut manual = ManualFiles::new(&pack.dir, &inst);
     for e in &entries {
-        match locate_entry(ctx, pack, e, &mut report)? {
-            Some((src, sha1)) => {
-                let rel = format!("{}/{}", e.kind.dir(), e.filename);
-                let local = e.source == Source::File;
-                desired.push(Desired { rel, src: src.clone(), sha1: sha1.clone(), kind: Some(e.kind), label: label(e), local });
-                if e.kind == ModKind::Datapack {
-                    for w in &worlds {
-                        desired.push(Desired {
-                            rel: format!("saves/{w}/datapacks/{}", e.filename),
-                            src: src.clone(),
-                            sha1: sha1.clone(),
-                            kind: Some(ModKind::Datapack),
-                            label: format!("{} (world {w})", label(e)),
-                            local,
-                        });
-                    }
-                }
+        let Some((src, sha1, filename)) = locate_entry(ctx, pack, e, &mut manual, &mut hashes, &mut report)? else { continue };
+        let Some(mut rel) = util::archive_path(&format!("{}/{filename}", e.target_dir())) else {
+            report.errors.push(format!("{}: '{}' is not a folder inside the instance", e.name, e.target_dir()));
+            continue;
+        };
+        match taken.get(&rel.to_lowercase()) {
+            Some(other) if *other == sha1 => continue,
+            Some(_) => {
+                // Two projects can call their file `core.jar`. Neither may push the other out.
+                let id: String = util::safe_component(&e.project_id).chars().take(40).collect();
+                let renamed = match rel.rsplit_once('.') {
+                    Some((stem, ext)) => format!("{stem}-{id}.{ext}"),
+                    None => format!("{rel}-{id}"),
+                };
+                report.warnings.push(format!("{}: another mod's file is also called {filename}; installed as {renamed}", e.name));
+                rel = renamed;
             }
-            None => continue,
+            None => {}
         }
+        taken.insert(rel.to_lowercase(), sha1.clone());
+        // A file the pack ships itself goes before the downloaded one.
+        if override_srcs.contains_key(&rel) {
+            continue;
+        }
+        let local = e.source == Source::File;
+        // A file with a folder of its own goes there only, and counts as what that folder is for.
+        let kind = if e.dir.is_some() { kind_of_rel(&rel) } else { Some(e.kind) };
+        if e.kind == ModKind::Datapack && e.dir.is_none() {
+            for w in &worlds {
+                desired.push(Desired {
+                    rel: format!("saves/{w}/datapacks/{filename}"),
+                    src: src.clone(),
+                    sha1: sha1.clone(),
+                    kind: Some(ModKind::Datapack),
+                    label: format!("{} (world {w})", label(e)),
+                    local,
+                });
+            }
+        }
+        desired.push(Desired { rel, src, sha1, kind, label: label(e), local });
     }
 
     // ---- 2. Agent ----
@@ -222,9 +260,12 @@ pub async fn sync_opts(
     let desired_rels: BTreeSet<&str> = desired.iter().map(|d| d.rel.as_str()).collect();
     let mut new_files: BTreeMap<String, String> = BTreeMap::new();
     let mut kinds_changed: BTreeSet<ModKind> = BTreeSet::new();
+    // Files in folders of their own: nothing is known about them, so they need a restart.
+    let mut others_changed: Vec<String> = Vec::new();
     for d in &desired {
         let target = inst.join(&d.rel);
-        let same = state.files.get(&d.rel) == Some(&d.sha1) && target.exists();
+        // The size tells a file that was cut short (a full disk, a crash).
+        let same = state.files.get(&d.rel) == Some(&d.sha1) && files::same_size(&d.src, &target);
         if same {
             report.unchanged += 1;
             new_files.insert(d.rel.clone(), d.sha1.clone());
@@ -253,12 +294,17 @@ pub async fn sync_opts(
             let placed = if d.local { util::replace_with_copy(&d.src, &target) } else { util::link_or_copy(&d.src, &target) };
             if let Err(e) = placed {
                 report.errors.push(format!("{}: {e}", d.rel));
+                // Still ours: without the old record it would stay behind when the pack drops it.
+                if let Some(old) = state.files.get(&d.rel) {
+                    new_files.insert(d.rel.clone(), old.clone());
+                }
                 continue;
             }
         }
         new_files.insert(d.rel.clone(), d.sha1.clone());
-        if let Some(k) = d.kind {
-            kinds_changed.insert(k);
+        match d.kind {
+            Some(k) => drop(kinds_changed.insert(k)),
+            None => others_changed.push(d.rel.clone()),
         }
         if existed {
             report.updated.push(d.label.clone());
@@ -273,8 +319,9 @@ pub async fn sync_opts(
     }
     for (rel, _) in state.files.iter().filter(|(r, _)| !desired_rels.contains(r.as_str())) {
         let target = inst.join(rel);
-        if let Some(k) = kind_of_rel(rel) {
-            kinds_changed.insert(k);
+        match kind_of_rel(rel) {
+            Some(k) => drop(kinds_changed.insert(k)),
+            None => others_changed.push(rel.clone()),
         }
         if kind_of_rel(rel) == Some(ModKind::Mod) {
             report.mod_changes.push(ModFileChange { rel: rel.clone(), label: rel.clone(), status: "removed".into(), src: None, sha1: None });
@@ -285,35 +332,27 @@ pub async fn sync_opts(
             }
         }
         report.removed.push(rel.clone());
-        if !dry_run && target.exists() {
-            if let Err(e) = std::fs::remove_file(&target) {
+        if !dry_run {
+            if let Err(e) = util::remove_if_exists(&target) {
                 report.errors.push(format!("remove {rel}: {e}"));
+                new_files.insert(rel.clone(), state.files[rel].clone());
             }
         }
     }
 
     // ---- 4. Overrides ----
-    let mut override_srcs: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut roots = vec![pack.dir.join("overrides")];
-    for name in pack.profile_chain_names(profile)? {
-        roots.push(pack.dir.join("profiles").join(&name).join("overrides"));
-    }
-    for root in roots {
-        for rel in util::walk_files(&root)? {
-            override_srcs.insert(rel.clone(), root.join(&rel));
-        }
-    }
     let mut new_overrides = BTreeMap::new();
     for (rel, src) in &override_srcs {
-        let sha = util::sha1_file(src)?;
+        let sha = hashes.sha1(src)?;
         let target = inst.join(rel);
         if state.overrides.get(rel) != Some(&sha) || !target.exists() {
             report.overrides_changed.push(rel.clone());
             if !dry_run {
-                if let Err(e) = util::ensure_parent(&target).and_then(|_| {
-                    std::fs::copy(src, &target).map(|_| ()).ctx(&target)
-                }) {
+                if let Err(e) = util::replace_with_copy(src, &target) {
                     report.errors.push(format!("override {rel}: {e}"));
+                    // Try again next time.
+                    new_overrides.insert(rel.clone(), String::new());
+                    continue;
                 }
             }
         }
@@ -321,7 +360,8 @@ pub async fn sync_opts(
     }
     for rel in state.overrides.keys().filter(|r| !override_srcs.contains_key(*r)) {
         report.overrides_changed.push(rel.clone());
-        if !dry_run {
+        // Unless a downloaded file just took its place.
+        if !dry_run && !new_files.contains_key(rel) {
             let _ = std::fs::remove_file(inst.join(rel));
         }
     }
@@ -337,20 +377,41 @@ pub async fn sync_opts(
     }
 
     // ---- 6. options.txt ----
-    let managed_packs: Vec<String> = new_files
-        .keys()
-        .filter(|r| r.starts_with("resourcepacks/"))
-        .filter_map(|r| r.strip_prefix("resourcepacks/").map(|n| format!("file/{n}")))
+    let pack_names = |files: &BTreeMap<String, String>, not_in: &BTreeMap<String, String>| -> Vec<String> {
+        let rels = files.keys().filter(|r| !not_in.contains_key(*r));
+        rels.filter_map(|r| r.strip_prefix("resourcepacks/")).filter(|n| !n.contains('/')).map(str::to_string).collect()
+    };
+    let options_path = inst.join("options.txt");
+    let base = options::DEFAULT_OPTIONS_FILES.iter().find_map(|f| override_srcs.get(*f)).map(PathBuf::as_path);
+    // Which packs are on is the pack author's choice if they ship options that say so.
+    let chosen = [override_srcs.get("options.txt").map(PathBuf::as_path), base]
+        .into_iter()
+        .flatten()
+        .any(|p| options::read(p).iter().any(|(k, _)| k == "resourcePacks"));
+    let (all, new) = match chosen {
+        true => (vec![], vec![]),
+        false => (pack_names(&new_files, &BTreeMap::new()), pack_names(&new_files, &state.files)),
+    };
+    let wanted_options = options::to_lines(&eff.options);
+    let other_version: Vec<String> = all
+        .iter()
+        .filter(|n| desired.iter().find(|d| d.rel == format!("resourcepacks/{n}")).is_some_and(|d| options::for_other_version(&d.src, &eff.minecraft)))
+        .cloned()
         .collect();
-    let removed_packs: Vec<String> = state
-        .files
-        .keys()
-        .filter(|r| r.starts_with("resourcepacks/") && !new_files.contains_key(*r))
-        .filter_map(|r| r.strip_prefix("resourcepacks/").map(|n| format!("file/{n}")))
-        .collect();
-    let automation_defaults = !pack.file.dev.no_automation_defaults;
-    match options::apply(&inst.join("options.txt"), &eff.options, automation_defaults, &managed_packs, &removed_packs, dry_run) {
-        Ok(changed) => report.options_changed = changed,
+    let wanted = options::Wanted {
+        options: &wanted_options,
+        // Once: old versions do not know all of these and drop them from the file again.
+        automation_defaults: !pack.file.dev.no_automation_defaults && (state.options_fp.is_empty() || !options_path.exists()),
+        plain_pack_names: options::plain_pack_names(&eff.minecraft),
+        packs: &all,
+        new_packs: &new,
+        removed_packs: &pack_names(&state.files, &new_files),
+        other_version: &other_version,
+    };
+    let options_fp = util::fingerprint(&eff.options);
+    match options::apply(&options_path, base, &wanted, dry_run) {
+        // The game rewrites this file all the time. Only what the pack changed counts as a change.
+        Ok(changed) => report.options_changed = changed && state.options_fp != options_fp,
         Err(e) => report.errors.push(format!("options.txt: {e}")),
     }
 
@@ -366,8 +427,12 @@ pub async fn sync_opts(
         .any(|r| !(r.starts_with("resourcepacks/") || r.contains("/datapacks/") || r.starts_with("datapacks/") || (r.starts_with("config/") && reload != ConfigReload::Restart)));
     let config_changed_any = !report.config_changed.is_empty() || report.overrides_changed.iter().any(|r| r.starts_with("config/"));
     let mods_changed = kinds_changed.contains(&ModKind::Mod) && !hold_mods;
-    report.restart_required =
-        mods_changed || report.launch_changed || report.options_changed || overrides_need_restart || (config_changed_any && reload == ConfigReload::Restart);
+    report.restart_required = mods_changed
+        || !others_changed.is_empty()
+        || report.launch_changed
+        || report.options_changed
+        || overrides_need_restart
+        || (config_changed_any && reload == ConfigReload::Restart);
     if mods_changed {
         let names = |status: &str| report.mod_changes.iter().filter(|c| c.status == status).map(|c| c.label.clone()).collect::<Vec<_>>();
         for (status, verb) in [("added", "added"), ("updated", "changed"), ("removed", "removed")] {
@@ -376,6 +441,9 @@ pub async fn sync_opts(
                 report.restart_reasons.push(format!("mods {verb}: {}", list(&n)));
             }
         }
+    }
+    if !others_changed.is_empty() {
+        report.restart_reasons.push(format!("files changed: {}", list(&others_changed)));
     }
     if report.launch_changed {
         report.restart_reasons.push("launch settings changed (Minecraft/loader version, JVM settings or username)".into());
@@ -409,10 +477,26 @@ pub async fn sync_opts(
     }
 
     if !dry_run {
-        let new_state = InstanceState { files: new_files, overrides: new_overrides, launch_fp };
+        let new_state = InstanceState { files: new_files, overrides: new_overrides, launch_fp, options_fp, hashed: hashes.into_known() };
         util::write_atomic(&state_path, serde_json::to_string_pretty(&new_state)?.as_bytes())?;
     }
     Ok(report)
+}
+
+/// The files a pack ships itself: path in the instance → file. Those of a profile win.
+pub fn override_files(pack: &Pack, profile: &str) -> Result<BTreeMap<String, PathBuf>> {
+    let mut files = BTreeMap::new();
+    let mut roots = vec![pack.dir.join("overrides")];
+    for name in pack.profile_chain_names(profile)? {
+        roots.push(pack.dir.join("profiles").join(&name).join("overrides"));
+    }
+    for root in roots {
+        for rel in util::walk_files(&root)? {
+            let file = root.join(&rel);
+            files.insert(rel, file);
+        }
+    }
+    Ok(files)
 }
 
 /// "a, b, c" or "a, b, c and 4 more".
@@ -457,55 +541,57 @@ pub fn list_worlds(inst: &Path) -> Vec<String> {
     out
 }
 
-/// Find (and stage into the file store) the file for a lock entry.
-fn locate_entry(ctx: &Ctx, pack: &Pack, e: &LockEntry, report: &mut SyncReport) -> Result<Option<(PathBuf, String)>> {
-    match e.source {
-        Source::File => {
-            let rel = e.path.clone().unwrap_or_default();
-            let abs = util::resolve_rel(&pack.dir, &rel);
-            if !abs.exists() {
-                report.warnings.push(format!("local file {} not found; skipped", abs.display()));
-                return Ok(None);
-            }
-            let sha = util::sha1_file(&abs)?;
-            Ok(Some((abs, sha)))
+/// Find (and stage into the file store) the file for a lock entry: where it is, its SHA-1 and the
+/// name it gets in the instance.
+fn locate_entry(
+    ctx: &Ctx,
+    pack: &Pack,
+    e: &LockEntry,
+    manual: &mut ManualFiles,
+    hashes: &mut Hashes,
+    report: &mut SyncReport,
+) -> Result<Option<(PathBuf, String, String)>> {
+    if e.source == Source::File {
+        let abs = util::resolve_rel(&pack.dir, e.path.as_deref().unwrap_or_default());
+        if !abs.exists() {
+            report.warnings.push(format!("local file {} not found; skipped", abs.display()));
+            return Ok(None);
         }
-        _ => {
-            if let Some(sha) = &e.sha1 {
-                let stored = ctx.paths.stored_file(sha, &e.filename);
-                if stored.exists() {
-                    return Ok(Some((stored, sha.clone())));
-                }
-            }
-            if e.manual {
-                // Look for a manually downloaded copy.
-                let mut candidates = vec![pack.dir.join("manual").join(&e.filename)];
-                if let Some(dl) = dirs::download_dir() {
-                    candidates.push(dl.join(&e.filename));
-                }
-                for c in candidates {
-                    if c.exists() {
-                        let sha = util::sha1_file(&c)?;
-                        if e.sha1.as_deref().is_some_and(|s| !s.eq_ignore_ascii_case(&sha)) {
-                            report.warnings.push(format!("{} has the wrong hash; ignoring", c.display()));
-                            continue;
-                        }
-                        let stored = ctx.paths.stored_file(&sha, &e.filename);
-                        util::ensure_parent(&stored)?;
-                        std::fs::copy(&c, &stored).ctx(&stored)?;
-                        return Ok(Some((stored, sha)));
-                    }
-                }
-                report.missing_manual.push(ManualDownload {
-                    name: e.name.clone(),
-                    filename: e.filename.clone(),
-                    page_url: e.page_url.clone(),
-                    sha1: e.sha1.clone(),
-                });
-                return Ok(None);
-            }
-            report.errors.push(format!("{}: file not available in store", e.name));
+        let sha = hashes.sha1(&abs)?;
+        return Ok(Some((abs, sha, e.filename.clone())));
+    }
+    if let Some(sha) = &e.sha1 {
+        if let Some(stored) = ctx.paths.find_stored(sha, &e.filename) {
+            let name = files::true_name(&e.filename, &stored);
+            return Ok(Some((stored, sha.clone(), name)));
+        }
+    }
+    if !e.manual {
+        report.errors.push(format!("{}: file not available in store", e.name));
+        return Ok(None);
+    }
+    match manual.find(e, hashes, report) {
+        Some((found, sha)) => {
+            let name = files::true_name(&e.filename, &found);
+            let stored = ctx.paths.stored_file(&sha, &name);
+            util::replace_with_copy(&found, &stored)?;
+            Ok(Some((stored, sha, name)))
+        }
+        None => {
+            report.missing_manual.push(ManualDownload::from(e));
             Ok(None)
         }
     }
 }
+
+/// Files that have to be downloaded by hand and are in none of the places where [`sync`] looks.
+pub fn missing_files(ctx: &Ctx, pack: &Pack, lock: &LockFile) -> Vec<ManualDownload> {
+    let mut manual = ManualFiles::new(&pack.dir, &instance_dir(&pack.dir, crate::pack::DEFAULT_PROFILE));
+    let mut hashes = Hashes::new(&pack.dir, BTreeMap::new());
+    let stored = |e: &LockEntry| e.sha1.as_ref().is_some_and(|sha| ctx.paths.find_stored(sha, &e.filename).is_some());
+    let missing = lock.entries.iter().filter(|e| e.manual && !stored(e));
+    missing.filter(|e| manual.find(e, &mut hashes, &mut SyncReport::default()).is_none()).map(ManualDownload::from).collect()
+}
+
+#[cfg(test)]
+mod tests;

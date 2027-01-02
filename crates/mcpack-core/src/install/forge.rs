@@ -91,7 +91,7 @@ fn fix_repo_url(url: &str) -> String {
     u.replace("http://repo1.maven.org", "https://repo1.maven.org").replace("http://repo.maven.apache.org", "https://repo.maven.apache.org")
 }
 
-fn normalize_libraries(libs: &mut Vec<Library>) {
+fn normalize_libraries(libs: &mut [Library]) {
     for l in libs.iter_mut() {
         if let Some(u) = &l.url {
             l.url = Some(fix_repo_url(u));
@@ -107,7 +107,7 @@ fn normalize_libraries(libs: &mut Vec<Library>) {
 pub async fn loader_json(ctx: &Ctx, kind: LoaderKind, mc: &str, loader_version: &str) -> Result<VersionJson> {
     // FML before Minecraft 1.6 ignores the game directory and works in %APPDATA%\.minecraft:
     // it would read and write the player's own Minecraft folder instead of the instance.
-    if kind == LoaderKind::Forge && crate::agent::mappings::mc_version_parts(mc).is_some_and(|v| v < vec![1, 6]) {
+    if kind == LoaderKind::Forge && !crate::meta::mc_at_least(mc, "1.6") {
         return Err(Error::Invalid(format!(
             "Forge for Minecraft {mc} is not supported: Forge before Minecraft 1.6 cannot run from an instance folder (it always uses %APPDATA%/.minecraft). Forge works from 1.6 on; vanilla {mc} works"
         )));
@@ -139,8 +139,15 @@ pub async fn loader_json(ctx: &Ctx, kind: LoaderKind, mc: &str, loader_version: 
         });
     }
     let file = std::fs::File::open(&installer).ctx(&installer)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| Error::Launch(format!("bad installer {}: {e}", installer.display())))?;
-    let profile: Value = serde_json::from_slice(&read_entry(&mut zip, "install_profile.json")?)?;
+    let read = zip::ZipArchive::new(file).map_err(Error::from).and_then(|mut z| Ok((serde_json::from_slice(&read_entry(&mut z, "install_profile.json")?)?, z)));
+    let (profile, mut zip): (Value, _) = match read {
+        Ok(r) => r,
+        Err(e) => {
+            // Its checksum is not known, so a damaged one would stay here for good.
+            let _ = std::fs::remove_file(&installer);
+            return Err(Error::Launch(format!("the download of the {} {loader_version} installer was damaged ({e}); try again", kind.display())));
+        }
+    };
 
     let libraries = ctx.paths.libraries();
     let mut info = InstallerInfo { installer: installer.clone(), installer_sha1: util::sha1_file(&installer)?, ..Default::default() };
@@ -167,7 +174,7 @@ pub async fn loader_json(ctx: &Ctx, kind: LoaderKind, mc: &str, loader_version: 
             if entry.is_dir() {
                 continue;
             }
-            if let Some(rel) = name.strip_prefix("maven/") {
+            if let Some(rel) = name.strip_prefix("maven/").and_then(util::archive_path) {
                 let dest = libraries.join(rel);
                 if !dest.exists() {
                     let mut buf = Vec::new();
@@ -197,8 +204,11 @@ pub fn installer_info(ctx: &Ctx, kind: LoaderKind, mc: &str, loader_version: &st
     serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
 }
 
+/// In the folder of a version whose installer steps are done.
+pub(crate) const PROCESSED: &str = ".mcpack-processed";
+
 fn marker_path(ctx: &Ctx, kind: LoaderKind, mc: &str, lv: &str) -> PathBuf {
-    ctx.paths.versions().join(version_id(kind, mc, lv)).join(".mcpack-processed")
+    ctx.paths.versions().join(version_id(kind, mc, lv)).join(PROCESSED)
 }
 
 fn load_modern(ctx: &Ctx, kind: LoaderKind, mc: &str, lv: &str) -> Result<Option<ModernProfile>> {
@@ -210,10 +220,11 @@ fn load_modern(ctx: &Ctx, kind: LoaderKind, mc: &str, lv: &str) -> Result<Option
     Ok(Some(serde_json::from_str(&text)?))
 }
 
-/// Libraries the processors need (downloaded with the game files). Empty once processed.
-pub fn processor_libraries(ctx: &Ctx, kind: LoaderKind, mc: &str, lv: &str) -> Result<Vec<Library>> {
+/// Libraries the processors need (downloaded with the game files). Empty once processed, unless all of
+/// it is done again (`verify`).
+pub fn processor_libraries(ctx: &Ctx, kind: LoaderKind, mc: &str, lv: &str, verify: bool) -> Result<Vec<Library>> {
     let Some(info) = installer_info(ctx, kind, mc, lv) else { return Ok(vec![]) };
-    if !info.modern || processed(ctx, kind, mc, lv, &info) {
+    if !info.modern || (!verify && processed(ctx, kind, mc, lv, &info)) {
         return Ok(vec![]);
     }
     let mut libs = load_modern(ctx, kind, mc, lv)?.map(|m| m.libraries).unwrap_or_default();
@@ -274,7 +285,9 @@ fn artifact_path(libraries: &Path, s: &str) -> Result<Option<PathBuf>> {
     }
 }
 
-/// Run the installer processors (modern installers) once per installer build.
+/// Run the installer processors (modern installers) once per installer build. With `verify` those whose
+/// results are damaged (or cannot be checked) run again.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_processors(
     ctx: &Ctx,
     kind: LoaderKind,
@@ -282,10 +295,11 @@ pub async fn run_processors(
     lv: &str,
     java: &Path,
     client_jar: &Path,
+    verify: bool,
     progress: &(dyn Fn(&str, Option<f64>, String) + Sync),
 ) -> Result<()> {
     let Some(info) = installer_info(ctx, kind, mc, lv) else { return Ok(()) };
-    if !info.modern || processed(ctx, kind, mc, lv, &info) {
+    if !info.modern || (!verify && processed(ctx, kind, mc, lv, &info)) {
         return Ok(());
     }
     let Some(profile) = load_modern(ctx, kind, mc, lv)? else { return Ok(()) };
@@ -362,11 +376,10 @@ pub async fn run_processors(
             }
         }
         tracing::info!(processor = %p.jar, ?args, "running installer processor");
-        let mut cmd = tokio::process::Command::new(java);
-        cmd.arg("-cp").arg(cp.join(sep)).arg(&main).args(&args).current_dir(&work);
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(0x0800_0000);
+        let mut cmd = crate::process::background(java);
+        cmd.arg("-cp").arg(cp.join(sep)).arg(&main).args(&args).current_dir(&work).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        for v in crate::launch::JAVA_VARIABLES {
+            cmd.env_remove(v);
         }
         let out = cmd
             .output()

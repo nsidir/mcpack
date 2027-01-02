@@ -47,7 +47,7 @@ pub struct Usage {
 const CONTENT: &[&str] = &["materials", "makes", "machines", "script"];
 
 /// Edges between mods as the player sees them: a mod carried by exactly one other counts as part of it.
-fn flat<'a>(g: &'a Graph) -> Vec<(&'a str, &'a str, &'a Edge)> {
+fn flat(g: &Graph) -> Vec<(&str, &str, &Edge)> {
     let owner: std::collections::HashMap<&str, &str> = g.nodes.iter().map(|n| (n.id.as_str(), g.owner(&n.id))).collect();
     g.edges
         .iter()

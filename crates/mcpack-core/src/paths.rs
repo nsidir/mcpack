@@ -47,8 +47,19 @@ impl Paths {
         self.cache().join("files")
     }
     pub fn stored_file(&self, sha1: &str, filename: &str) -> PathBuf {
-        let prefix = if sha1.len() >= 2 { &sha1[..2] } else { "xx" };
+        let prefix = sha1.get(..2).unwrap_or("xx");
         self.file_store().join(prefix).join(sha1).join(filename)
+    }
+    /// A stored copy of this content, under `filename` or any other name it was stored by.
+    pub fn find_stored(&self, sha1: &str, filename: &str) -> Option<PathBuf> {
+        let exact = self.stored_file(sha1, filename);
+        if exact.is_file() {
+            return Some(exact);
+        }
+        let mut others: Vec<PathBuf> = std::fs::read_dir(exact.parent()?).ok()?.flatten().map(|e| e.path()).collect();
+        others.retain(|p| p.is_file() && !p.extension().is_some_and(|x| x == "part"));
+        others.sort();
+        others.into_iter().next()
     }
     pub fn config_file(&self) -> PathBuf {
         self.home.join("config.toml")
