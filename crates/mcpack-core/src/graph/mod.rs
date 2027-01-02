@@ -6,6 +6,7 @@
 
 pub mod classfile;
 pub mod data;
+pub mod doubles;
 pub mod export;
 pub mod issues;
 pub mod scan;
@@ -165,6 +166,8 @@ pub struct Graph {
     pub summary: Summary,
     pub issues: Vec<Problem>,
     pub insights: Vec<Problem>,
+    /// What more than one mod brings.
+    pub doubles: Vec<doubles::Double>,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub run: Run,
@@ -213,7 +216,7 @@ impl Graph {
 }
 
 /// Lower-case letters and digits only, for comparing names written differently.
-pub fn squash(s: &str) -> String {
+pub(crate) fn squash(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
 }
 
@@ -322,7 +325,7 @@ fn in_datapack(rel: &str) -> Option<(String, String)> {
 }
 
 /// Which mod does `config/<file>` belong to?
-fn config_owner(rel: &str, keys: &[(String, usize)]) -> Option<usize> {
+pub(crate) fn config_owner(rel: &str, keys: &[(String, usize)]) -> Option<usize> {
     let rest = rel.split_once('/').map(|(_, r)| r)?;
     let first = rest.split('/').next()?;
     let mut candidates = vec![first];
@@ -900,6 +903,7 @@ pub fn build(src: &Source) -> crate::error::Result<Graph> {
         copies: copies.into_iter().map(|((x, y), n)| ((g.nodes[x].id.clone(), g.nodes[y].id.clone()), n)).collect(),
         orphans: orphans.into_iter().collect(),
     };
+    g.doubles = doubles::find(&g);
     issues::find(&mut g, &facts);
     let kind = |k: &str| g.nodes.iter().filter(|n| n.kind == k).count();
     g.summary = Summary {

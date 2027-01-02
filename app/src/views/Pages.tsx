@@ -1,8 +1,8 @@
 import { Activity, Check, CircleAlert, CircleCheck, CircleMinus, Copy, ExternalLink, FolderOpen, LoaderCircle, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { type ActivityEvent, backend, type Origin } from "../api";
+import { type ActivityEvent, backend, type Origin, type SharedSettings } from "../api";
 import { Badge, Button, copy, Empty, fmt, IconButton, joinPath, Notice, Segmented, Switch, useNow } from "../components/ui";
-import { openUrl, type Theme, useStore } from "../store";
+import { openUrl, plural, profileOf, type Theme, useStore } from "../store";
 
 // ---------------------------------------------------------------- activity
 
@@ -176,6 +176,61 @@ function Snippet({ text }: { text: string }) {
   );
 }
 
+/** Keys, volume and the like for all packs. */
+function SharedSection() {
+  const on = useStore((s) => !!s.config?.share_settings);
+  const packs = useStore((s) => s.packs);
+  const { run, saveConfig } = useStore.getState();
+  const [shared, setShared] = useState<SharedSettings | null>(null);
+  const [from, setFrom] = useState("");
+  const now = useNow(30_000);
+  useEffect(() => void backend.sharedSettings().then(setShared, () => {}), [on]);
+  const own = packs.filter((p) => !p.error);
+  const take = async () => {
+    const p = own.find((x) => x.id === from);
+    if (!p) return;
+    const r = await run(backend.takeSettings(p.id, profileOf(p)), `The settings of ${p.name} are now those of all packs`);
+    if (r) setShared(r);
+  };
+  return (
+    <section>
+      <h2>Settings of the game</h2>
+      <div className="panel">
+        <div className="setting-row">
+          <div className="grow">
+            <div className="label">The same in all packs</div>
+            <div className="desc">Keys, sound volume, language, sensitivity and the like. What you change in one game is there in the next one you start. What a pack sets itself stays with that pack.</div>
+          </div>
+          <Switch checked={on} onChange={(v) => void saveConfig({ share_settings: v })} label="The same settings in all packs" />
+        </div>
+        {on && (
+          <div className="setting-row">
+            <div className="grow">
+              <div className="label">Take them from a pack</div>
+              <div className="desc">
+                {shared && shared.at_ms > 0
+                  ? `${plural(Object.keys(shared.options).length, "setting")} from ${shared.from}, ${fmt.ago(shared.at_ms, now)}.`
+                  : "None yet: the first game you change something in brings them."}
+              </div>
+            </div>
+            <select className="select" aria-label="Pack" value={from} onChange={(e) => setFrom(e.target.value)}>
+              <option value="">Choose a pack</option>
+              {own.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <Button disabled={!from} onClick={() => void take()}>
+              Take
+            </Button>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export function SettingsPage() {
   const config = useStore((s) => s.config);
   const info = useStore((s) => s.info);
@@ -316,6 +371,32 @@ export function SettingsPage() {
                   onCommit={(v) => {
                     const n = Math.round(Number(v));
                     set({ download_concurrency: Number.isFinite(n) ? Math.min(64, Math.max(1, n)) : config.download_concurrency });
+                  }}
+                />
+              </div>
+            </div>
+          </section>
+
+          <SharedSection />
+
+          <section>
+            <h2>History</h2>
+            <div className="panel">
+              <div className="setting-row">
+                <div className="grow">
+                  <label className="label" htmlFor="s-hist">
+                    Snapshots to keep
+                  </label>
+                  <div className="desc">Of those that mcpack makes by itself, for each pack. 0 switches the history off. What you keep yourself stays until you delete it.</div>
+                </div>
+                <CommitInput
+                  id="s-hist"
+                  className="input num"
+                  inputMode="numeric"
+                  value={String(config.history_limit)}
+                  onCommit={(v) => {
+                    const n = Math.round(Number(v));
+                    set({ history_limit: v.trim() && Number.isFinite(n) ? Math.min(1000, Math.max(0, n)) : config.history_limit });
                   }}
                 />
               </div>

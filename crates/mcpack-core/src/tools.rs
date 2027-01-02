@@ -20,7 +20,7 @@ use crate::registry::{self, ActivityEntry};
 use crate::resolve::UpdatePolicy;
 use crate::source::SearchFilters;
 use crate::testing::{SmokeOptions, WorldOptions};
-use crate::{util, Launcher, LoaderKind};
+use crate::{bisect, history, util, Launcher, LoaderKind};
 
 /// Who is calling (recorded in the activity journal).
 #[derive(Debug, Clone)]
@@ -49,7 +49,8 @@ const WORLD_PATIENCE: Duration = Duration::from_secs(300);
 const QUIET: &[&str] = &[
     "app_info", "config_get", "pack_list", "pack_show", "pack_get", "profile_show", "sessions", "session_status", "logs",
     "activity", "watch_events", "watches", "minecraft_versions", "loader_versions", "agent_status", "help", "overview",
-    "mod_graph", "mod_usage", "runtime_report", "search_mods", "mod_versions", "check_updates",
+    "mod_graph", "mod_usage", "runtime_report", "search_mods", "mod_versions", "check_updates", "worlds", "world_check",
+    "history_list", "history_diff", "bisect_status", "benchmark_results", "servers",
 ];
 
 // ---------------------------------------------------------------- definitions
@@ -138,14 +139,14 @@ pub fn all_definitions() -> Vec<Value> {
         tool(
             "help",
             "Map of all tools by group. help tool=<name> gives a tool's full description and arguments; help topic=<name> gives a guide (workflows, pack-settings, hot-reload, testing, errors, results).",
-            json!({"tool": {"type": "string"}, "topic": {"type": "string", "enum": ["workflows", "pack-settings", "hot-reload", "testing", "errors", "results"]}}),
+            json!({"tool": {"type": "string"}, "topic": {"type": "string", "enum": crate::guide::topic_names()}}),
             &[],
         ),
         tool("app_info", "Launcher version, home directory, agent-supported Minecraft versions.", json!({}), &[]),
         tool("config_get", "Global launcher config (CurseForge key masked).", json!({}), &[]),
         tool(
             "config_set",
-            "Set global config: key+value, or `config` object with any of curseforge_api_key, username, java_path, download_concurrency.",
+            "Set global config: key+value, or `config` object with any of curseforge_api_key, username, java_path, download_concurrency, history_limit (automatic snapshots kept per pack, 0 = none), share_settings (true: keys, sound and language changed in one pack are changed in all).",
             json!({"key": {"type": "string"}, "value": {"type": "string"}, "config": {"type": "object"}}),
             &[],
         ),
@@ -177,7 +178,7 @@ pub fn all_definitions() -> Vec<Value> {
         tool(
             "open_folder",
             "Open a pack's instance folder (game dir: mods, config, saves, logs) or the pack folder in the system file manager. Returns the path.",
-            json!({"pack": p_pack(), "profile": p_profile(), "what": {"type": "string", "enum": ["instance", "pack", "manual"], "description": "default instance; manual: where files go that were downloaded by hand"}}),
+            json!({"pack": p_pack(), "profile": p_profile(), "what": {"type": "string", "enum": ["instance", "pack", "manual", "server"], "description": "default instance; manual: where files go that were downloaded by hand; server: what server_export wrote"}}),
             &["pack"],
         ),
         tool("pack_show", "Pack summary: settings, profiles, resolved content (with dependency flags), lock state, running sessions.", json!({"pack": p_pack()}), &["pack"]),
@@ -235,7 +236,7 @@ pub fn all_definitions() -> Vec<Value> {
         ),
         tool(
             "mod_graph",
-            "Graph how the pack's mods relate: dependencies, recipes and items, tags, load conditions, code, configs, scripts. Also lists issues (missing or broken content) and insights (unused libraries, leftover configs, missing optional mods). Give `pack`, or `path` for any instance folder or modpack zip (other launchers too, Forge 1.7.10 – 1.12.2 included). `out` writes a file instead: .json, .dot, .graphml, .csv, or .trace.json (how the scan ran).",
+            "Graph how the pack's mods relate: dependencies, recipes and items, tags, load conditions, code, configs, scripts. Also lists issues (missing or broken content), insights (unused libraries, leftover configs, missing optional mods) and doubles (materials, ores and jobs that more than one mod brings). Give `pack`, or `path` for any instance folder or modpack zip (other launchers too, Forge 1.7.10 – 1.12.2 included). `out` writes a file instead: .json, .dot, .graphml, .csv, or .trace.json (how the scan ran).",
             json!({
                 "pack": p_pack(), "profile": p_profile(),
                 "path": {"type": "string", "description": "instance folder or .zip/.mrpack instead of a pack"},
@@ -291,6 +292,7 @@ pub fn all_definitions() -> Vec<Value> {
                 "agent": {"type": "boolean"}, "username": {"type": "string"},
                 "extra_jvm_args": {"type": "array", "items": {"type": "string"}}, "extra_game_args": {"type": "array", "items": {"type": "string"}},
                 "allow_missing": {"type": "boolean", "description": "start although files that only a person can download are missing (default false: the error manual_download lists them)"},
+                "ask_worlds": {"type": "boolean", "description": "do not start when that would change a world for good (mods with content are gone, another version), but fail with worlds_at_risk, which lists them; the next launch without this goes on and is not asked about the same again. Without it, such worlds are kept in the history and the result has a warning"},
                 "wait": {"type": "boolean"}, "timeout_secs": {"type": "integer", "description": "with wait; by default longer the more mods there are"},
             }),
             &["pack"],
@@ -320,11 +322,130 @@ pub fn all_definitions() -> Vec<Value> {
                     "type": "object", "description": "also enter this world, made if it is not there; {} or only a name will do",
                     "properties": {"name": {"type": "string"}, "create": {"type": "boolean"}, "flat": {"type": "boolean"}, "seed": {"type": "integer"}, "game_mode": {"type": "string", "enum": ["survival", "creative", "adventure", "spectator"]}},
                 },
-                "commands": {"type": "array", "items": {"type": "string"}, "description": "to run in the world; their output is returned"}, "screenshot": {"type": "boolean"},
+                "commands": {"type": "array", "items": {"type": "string"}, "description": "to run in the world; their output is returned"}, "play_secs": {"type": "integer", "description": "stay in the world this long"}, "screenshot": {"type": "boolean"},
                 "allow_missing": {"type": "boolean", "description": "test although files that only a person can download are missing"},
             }),
             &["pack"],
         ),
+        tool("worlds", "Singleplayer worlds of a profile: version, size, mods they were last played with, and `risk` when opening one now would change it for good.", json!({"pack": p_pack(), "profile": p_profile()}), &["pack"]),
+        tool(
+            "world_check",
+            "Look through worlds block by block: what would vanish if they were opened with the mods as they are now. With `without`, if these mods were taken out as well. Nothing is changed.",
+            json!({"pack": p_pack(), "profile": p_profile(), "world": {"type": "string", "description": "folder in saves/ (default: all)"}, "without": {"type": "array", "items": {"type": "string"}, "description": "ids, slugs or filenames of mods to imagine away"}}),
+            &["pack"],
+        ),
+        tool(
+            "history_list",
+            "Snapshots of a pack, newest first: mods, locked versions, configs and options, made before every change and at every launch. `played.outcome` ok means the game came to its menu with it.",
+            json!({"pack": p_pack(), "limit": {"type": "integer", "description": "default 50"}}),
+            &["pack"],
+        ),
+        tool(
+            "history_save",
+            "Keep the state of the pack as it is now, under a name. Not removed automatically.",
+            json!({"pack": p_pack(), "profile": p_profile(), "label": {"type": "string"}, "worlds": {"type": "array", "items": {"type": "string"}, "description": "also these worlds (folders in saves/), or \"*\" for all; only what has changed is stored again"}}),
+            &["pack"],
+        ),
+        tool(
+            "history_diff",
+            "What changed between two snapshots: mods with their versions, and the exact settings and lines in every config file.",
+            json!({"pack": p_pack(), "from": {"type": "string", "description": "snapshot id, `latest`, or `good` for the last one that worked"}, "to": {"type": "string", "description": "the same, or `now` (default)"}, "file": {"type": "string", "description": "only files whose path has this in it, with every line"}}),
+            &["pack", "from"],
+        ),
+        tool(
+            "history_restore",
+            "Go back to a snapshot. The state before is kept first (`undo` in the result). Worlds are only touched with worlds=true.",
+            json!({"pack": p_pack(), "id": {"type": "string", "description": "snapshot id, `latest` or `good`"}, "only": {"type": "array", "items": {"type": "string"}, "description": "only these files or folders, as history_diff names them"}, "worlds": {"type": "boolean", "description": "also replace the worlds by those in the snapshot, or in the next later one that has any: worlds are kept when the next launch would change them for good"}}),
+            &["pack", "id"],
+        ),
+        tool("history_delete", "Delete snapshots and the files only they have.", json!({"pack": p_pack(), "ids": {"type": "array", "items": {"type": "string"}}}), &["pack", "ids"]),
+        tool(
+            "bisect_start",
+            "Find the mod or setting that breaks the game, by trying halves of what changed since it worked. Runs in a throw-away copy; worlds and settings are not touched. Takes about log2(n) launches, several minutes each in large packs.",
+            json!({
+                "pack": p_pack(), "profile": p_profile(),
+                "good": {"type": "string", "description": "snapshot that worked (default: the last one known to), or `none` to search among all mods"},
+                "enter_world": {"type": "boolean", "description": "go into a new world as well, for crashes that only happen there"},
+                "world": {"type": "string", "description": "go into a copy of this world of yours"},
+                "play_secs": {"type": "integer", "description": "stay in the world this long"},
+                "manual": {"type": "boolean", "description": "a person looks at every try and answers with bisect_answer: for problems that are no crash"},
+                "timeout_secs": {"type": "integer", "description": "for one launch"},
+                "resume": {"type": "boolean", "description": "go on with the search that was stopped"},
+                "wait": {"type": "boolean", "description": "return when it is done (default). false returns at once, follow with bisect_status; only where mcpack goes on running (app, server)"},
+            }),
+            &["pack"],
+        ),
+        tool("bisect_status", "How far the search for the culprit is, every try so far, and the result.", json!({"pack": p_pack()}), &["pack"]),
+        tool(
+            "bisect_answer",
+            "In a manual search: say how the game was, and start the next try.",
+            json!({"pack": p_pack(), "outcome": {"type": "string", "enum": ["good", "bad", "skip"], "description": "skip: cannot tell"}, "wait": {"type": "boolean"}}),
+            &["pack", "outcome"],
+        ),
+        tool("bisect_stop", "Stop the search; it can go on later with resume=true. forget=true deletes what it found out.", json!({"pack": p_pack(), "forget": {"type": "boolean"}}), &["pack"]),
+        tool(
+            "benchmark_start",
+            "Measure what each shader and resource pack costs: average FPS, 1% lows, frame times and graphics memory, in the same view of the same world. Runs in a throw-away copy with your settings and opens a game window for a few minutes.",
+            json!({
+                "pack": p_pack(), "profile": p_profile(),
+                "packs": {"type": "array", "items": {"type": "string"}, "description": "file names in shaderpacks/ or resourcepacks/ (default: all)"},
+                "seconds": {"type": "integer", "description": "of one measurement (default 15)"},
+                "world": {"type": "string", "description": "measure in a copy of this world, where its player stands (default: a new one, always the same)"},
+                "width": {"type": "integer"}, "height": {"type": "integer"},
+                "wait": {"type": "boolean", "description": "return when it is done (default). false returns at once, follow with benchmark_results; only where mcpack goes on running (app, server)"},
+            }),
+            &["pack"],
+        ),
+        tool("benchmark_results", "Benchmarks of this pack, newest first; one that is running fills up row by row.", json!({"pack": p_pack()}), &["pack"]),
+        tool("benchmark_stop", "Stop the benchmark; the rows so far are kept.", json!({"pack": p_pack()}), &["pack"]),
+        tool(
+            "shared_settings",
+            "Keys, sound volume, language and the like that are the same in all packs (when share_settings is on): shows them, takes them from one pack, or forgets them. What a pack sets under [options] in pack.toml stays with that pack.",
+            json!({
+                "take_from": {"type": "string", "description": "pack whose present settings become those of all packs"}, "profile": p_profile(),
+                "forget": {"type": "boolean", "description": "the packs keep what they have"},
+            }),
+            &[],
+        ),
+        tool(
+            "server_export",
+            "Write a dedicated server for the pack: docker-compose.yml, start scripts and data/ with the configs and the mods, without those only players need. Run it again to bring the folder up to date. `mods` in the result says for each one why it is there or not.",
+            json!({
+                "pack": p_pack(), "profile": p_profile(),
+                "out": {"type": "string", "description": "folder (default: <pack>/server)"},
+                "memory": {"type": "string", "description": "for the server's Java, e.g. 6G (default: server.memory of pack.toml, or 4G)"},
+                "port": {"type": "integer", "description": "default 25565"},
+                "world": {"type": "string", "description": "take this singleplayer world (folder in saves/) along"},
+                "accept_eula": {"type": "boolean", "description": "true only if the person who runs the server has accepted https://aka.ms/MinecraftEULA; without it the server does not start until they write it into the files"},
+            }),
+            &["pack"],
+        ),
+        tool(
+            "server_sync",
+            "Make the pack and its server the same again, in a folder or on another computer over ssh: mods go to the server, changed configs in both directions. Worlds, players and logs are never touched. Start with dry_run=true.",
+            json!({
+                "pack": p_pack(), "profile": p_profile(),
+                "target": {"type": "string", "description": "folder, user@host:/folder or ssh://user@host:port/folder (default: the one used last). ssh has to work without a password"},
+                "direction": {"type": "string", "enum": ["both", "push", "pull"], "description": "push: only to the server, pull: only from it (default both)"},
+                "prefer": {"type": "string", "enum": ["pack", "server"], "description": "who is right about files that changed on both sides (default: they are listed in `conflicts` and left alone)"},
+                "dry_run": {"type": "boolean", "description": "only say what would happen"},
+                "setup": {"type": "boolean", "description": "put a whole new server there when the folder is empty or missing"},
+                "accept_eula": {"type": "boolean", "description": "with setup: as in server_export"},
+            }),
+            &["pack"],
+        ),
+        tool(
+            "server_test",
+            "Start the server of the pack once in a throw-away folder, and see whether players could join. With fix=true, mods that only players need and that keep it from starting are left out (server.exclude in pack.toml) until it starts.",
+            json!({
+                "pack": p_pack(), "profile": p_profile(),
+                "accept_eula": {"type": "boolean", "description": "true only if the person has accepted https://aka.ms/MinecraftEULA; needed"},
+                "fix": {"type": "boolean"}, "memory": {"type": "string"}, "timeout_secs": {"type": "integer", "description": "for one start (default 600)"},
+            }),
+            &["pack", "accept_eula"],
+        ),
+        tool("server_test_stop", "Stop the test of the server that is going on.", json!({"pack": p_pack()}), &["pack"]),
+        tool("servers", "Places this pack was synced with, the last one first.", json!({"pack": p_pack()}), &["pack"]),
         tool("diagnose", "Analyze the latest run's log + crash report into structured problems with suggested fixes.", json!({"pack": p_pack(), "profile": p_profile(), "session": p_session()}), &["pack"]),
         tool(
             "search_mods",
@@ -517,6 +638,35 @@ fn spec_from_args(a: &Value) -> Result<ModSpec> {
     Ok(spec)
 }
 
+/// Without the list of everything in it, which is long and the same in most snapshots.
+fn brief_snapshot(s: &history::Snapshot) -> Result<Value> {
+    let mut v = serde_json::to_value(s)?;
+    if let Some(o) = v.as_object_mut() {
+        o.remove("tree");
+        o.remove("content");
+        o.insert("mods".into(), json!(s.content.iter().filter(|c| c.kind == ModKind::Mod).count()));
+        o.insert("worked".into(), json!(s.worked()));
+    }
+    Ok(v)
+}
+
+/// Without the hashes of the files.
+fn brief_bisect(r: &bisect::Bisect) -> Result<Value> {
+    let mut v = serde_json::to_value(r)?;
+    for k in ["signature", "pid", "pid_started"] {
+        v.as_object_mut().map(|o| o.remove(k));
+    }
+    for (c, full) in v["changes"].as_array_mut().into_iter().flatten().zip(&r.changes) {
+        let Some(o) = c.as_object_mut() else { continue };
+        for k in ["old", "new", "needs"] {
+            o.remove(k);
+        }
+        let files: std::collections::BTreeSet<&String> = full.old.keys().chain(full.new.keys()).collect();
+        o.insert("files".into(), json!(files));
+    }
+    Ok(v)
+}
+
 // ---------------------------------------------------------------- dispatcher
 
 /// Call a tool by name. Records the call in the activity journal and emits activity events.
@@ -697,7 +847,11 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
                 }
                 Some("pack") => d.clone(),
                 Some("manual") => d.join(crate::pack::MANUAL_DIR),
-                Some(other) => return Err(Error::Invalid(format!("what must be instance, pack or manual, not '{other}'"))),
+                Some("server") => match d.join(crate::server::FOLDER) {
+                    p if p.is_dir() => p,
+                    p => return Err(Error::NotFound(format!("no server in {}; server_export makes one", p.display()))),
+                },
+                Some(other) => return Err(Error::Invalid(format!("what must be instance, pack, manual or server, not '{other}'"))),
             };
             if !d.join(crate::pack::PACK_FILE).exists() {
                 return Err(Error::NotFound(format!("no pack at {}", d.display())));
@@ -844,6 +998,67 @@ async fn dispatch(l: &Launcher, tool: &str, a: &Value) -> Result<Value> {
         "smoke_test" => {
             let opts: SmokeOptions = from(a)?;
             to(l.smoke_test(&pack_arg(a)?, opts).await?)
+        }
+        "worlds" => to(l.worlds(&pack_arg(a)?, &profile_arg(a)).await?),
+        "world_check" => to(l.world_check(&pack_arg(a)?, &profile_arg(a), s(a, "world").as_deref(), &names(a, "without")?).await?),
+        "history_list" => {
+            let all = l.history_list(&pack_arg(a)?).await?;
+            let total = all.len();
+            let all: Result<Vec<Value>> = all.iter().take(u(a, "limit").unwrap_or(50) as usize).map(brief_snapshot).collect();
+            Ok(json!({"snapshots": all?, "total": total}))
+        }
+        "history_save" => brief_snapshot(&l.history_save(&pack_arg(a)?, &profile_arg(a), &s(a, "label").unwrap_or_default(), &names(a, "worlds")?).await?),
+        "history_diff" => {
+            let to_ = s(a, "to").unwrap_or_else(|| "now".into());
+            to(l.history_diff(&pack_arg(a)?, &req(a, "from")?, &to_, s(a, "file").as_deref()).await?)
+        }
+        "history_restore" => {
+            let what = history::What { only: names(a, "only")?, worlds: b(a, "worlds").unwrap_or(false) };
+            to(l.history_restore(&pack_arg(a)?, &req(a, "id")?, what).await?)
+        }
+        "history_delete" => {
+            let ids = names(a, "ids")?;
+            l.history_delete(&pack_arg(a)?, &ids).await?;
+            Ok(json!({"deleted": ids}))
+        }
+        "bisect_start" => {
+            let (pack, wait) = (pack_arg(a)?, b(a, "wait").unwrap_or(true));
+            let r = match b(a, "resume").unwrap_or(false) {
+                true => l.bisect_resume(&pack, wait).await?,
+                false => l.bisect_start(&pack, from(a)?, wait).await?,
+            };
+            brief_bisect(&r)
+        }
+        "bisect_status" => match l.bisect_status(&pack_arg(a)?) {
+            Some(r) => brief_bisect(&r),
+            None => Ok(Value::Null),
+        },
+        "bisect_answer" => {
+            let outcome = from(&json!(req(a, "outcome")?))?;
+            brief_bisect(&l.bisect_answer(&pack_arg(a)?, outcome, b(a, "wait").unwrap_or(true)).await?)
+        }
+        "bisect_stop" => match l.bisect_stop(&pack_arg(a)?, b(a, "forget").unwrap_or(false)).await? {
+            Some(r) => brief_bisect(&r),
+            None => Ok(json!({"forgotten": true})),
+        },
+        "benchmark_start" => to(l.benchmark_start(&pack_arg(a)?, from(a)?, b(a, "wait").unwrap_or(true)).await?),
+        "benchmark_results" => to(l.benchmarks(&pack_arg(a)?)),
+        "benchmark_stop" => Ok(json!({"stopped": l.benchmark_stop(&pack_arg(a)?)})),
+        "shared_settings" => match s(a, "take_from") {
+            Some(p) => to(l.take_shared_settings(Path::new(&p), &profile_arg(a))?),
+            None if b(a, "forget").unwrap_or(false) => {
+                l.forget_shared_settings()?;
+                Ok(json!({"forgotten": true}))
+            }
+            None => to(l.shared_settings()),
+        },
+        "server_export" => to(l.server_export(&pack_arg(a)?, &profile_arg(a), from(a)?).await?),
+        "server_sync" => to(l.server_sync(&pack_arg(a)?, &profile_arg(a), from(a)?).await?),
+        "server_test" => to(l.server_test(&pack_arg(a)?, &profile_arg(a), from(a)?).await?),
+        "server_test_stop" => Ok(json!({"stopped": l.server_test_stop(&pack_arg(a)?)})),
+        "servers" => {
+            let all = l.servers(&pack_arg(a)?).into_iter().map(|(target, k)| json!({"target": target, "profile": k.profile, "at_ms": k.at_ms, "files": k.files.len()}));
+            Ok(Value::Array(all.collect()))
         }
         "mod_graph" => {
             let g = graph_arg(l, a).await?;
@@ -1285,6 +1500,26 @@ mod tests {
 
     /// Every advertised tool is in exactly one help group, every group entry is a real tool, and
     /// the advertised list is the short form.
+    /// What a call needs on the stack. The futures of everything a tool waits for are part of its own, so
+    /// those of the large ones are put on the heap; a thread has 2 MB, and debug builds copy these around.
+    #[tokio::test]
+    async fn calls_fit_on_the_stack() {
+        let home = tempfile::tempdir().unwrap();
+        let l = Launcher::with_home(home.path()).unwrap();
+        let a = json!({});
+        let d = Path::new("x");
+        let sizes = [
+            ("dispatch", std::mem::size_of_val(&dispatch(&l, "help", &a))),
+            ("launch", std::mem::size_of_val(&l.launch(d, LaunchOptions::default()))),
+            ("smoke_test", std::mem::size_of_val(&l.smoke_test(d, SmokeOptions::default()))),
+            ("resolve", std::mem::size_of_val(&l.resolve(d, UpdatePolicy::default()))),
+            ("doctor", std::mem::size_of_val(&l.doctor(d, DoctorOptions::default()))),
+            ("restore", std::mem::size_of_val(&l.history_restore(d, "x", history::What::default()))),
+            ("bisect", std::mem::size_of_val(&l.bisect_start(d, bisect::BisectOptions::default(), true))),
+        ];
+        assert!(sizes.iter().all(|(_, n)| *n < 16_000), "{sizes:?}");
+    }
+
     #[test]
     fn help_groups_cover_every_tool() {
         let names: Vec<String> = definitions().iter().map(|d| d["name"].as_str().unwrap().to_string()).collect();

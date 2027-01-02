@@ -35,6 +35,7 @@ public final class Boot {
                     Game game = new Game(inst, Mappings.load(mappings));
                     Handlers handlers = new Handlers(game);
                     Recorder.start(inst, handlers);
+                    if (Boolean.getBoolean("mcpack.agent.background")) handlers.hideWindow();
                     new Server(Integer.parseInt(port.trim()), token, handlers).run();
                 } catch (Throwable e) {
                     Log.error("agent failed to start", e);

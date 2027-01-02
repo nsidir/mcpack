@@ -47,6 +47,10 @@ pub struct LaunchOptions {
     /// Start even when files are missing that only a person can download.
     #[serde(default)]
     pub allow_missing: bool,
+    /// Fail with [`Error::WorldsAtRisk`] instead of starting a game that would change worlds for good, unless
+    /// somebody was told about it before.
+    #[serde(default)]
+    pub ask_worlds: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

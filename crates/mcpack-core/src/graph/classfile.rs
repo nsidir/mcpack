@@ -35,6 +35,8 @@ pub struct ForgeMod {
     pub dependencies: Option<String>,
     /// `acceptedMinecraftVersions`
     pub minecraft: Option<String>,
+    /// `clientSideOnly`: a server does not load it.
+    pub client_only: bool,
 }
 
 struct Reader<'a> {
@@ -108,6 +110,7 @@ struct Pool<'a> {
     /// Where the name of each class is.
     classes: Vec<usize>,
     strings: Vec<usize>,
+    numbers: std::collections::HashMap<usize, usize>,
 }
 
 impl<'a> Pool<'a> {
@@ -118,7 +121,7 @@ impl<'a> Pool<'a> {
         }
         r.take(4)?;
         let count = r.u2()?;
-        let mut p = Pool { utf: vec![None; count.max(1)], classes: vec![0; count.max(1)], strings: vec![] };
+        let mut p = Pool { utf: vec![None; count.max(1)], classes: vec![0; count.max(1)], strings: vec![], numbers: Default::default() };
         let mut i = 1;
         while i < count {
             match r.u1()? {
@@ -126,7 +129,8 @@ impl<'a> Pool<'a> {
                     let n = r.u2()?;
                     p.utf[i] = Some(r.take(n)?);
                 }
-                3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => {
+                3 => drop(p.numbers.insert(i, r.u4()?)),
+                4 | 9 | 10 | 11 | 12 | 17 | 18 => {
                     r.take(4)?;
                 }
                 5 | 6 => {
@@ -263,6 +267,7 @@ fn forge_things(r: &mut Reader, pool: &Pool) -> OldForge {
                         "version" => m.version = Some(v),
                         "dependencies" => m.dependencies = Some(v),
                         "acceptedMinecraftVersions" => m.minecraft = Some(v),
+                        "clientSideOnly" => m.client_only = v == "true",
                         _ => {}
                     }
                 }
@@ -325,7 +330,7 @@ fn annotations(r: &mut Reader, pool: &Pool) -> Option<Vec<Annotation>> {
     Some(out)
 }
 
-/// Skip one annotation value; a text is returned.
+/// Skip one annotation value; a text is returned, and yes or no as one.
 fn element(a: &mut Reader, pool: &Pool, depth: u32) -> Option<Option<String>> {
     // Real ones are two or three levels deep; a made-up one must not use up the stack.
     if depth > 32 {
@@ -335,6 +340,10 @@ fn element(a: &mut Reader, pool: &Pool, depth: u32) -> Option<Option<String>> {
         b's' => {
             let i = a.u2()?;
             return Some(pool.string(i));
+        }
+        b'Z' => {
+            let i = a.u2()?;
+            return Some(pool.numbers.get(&i).map(|n| (*n != 0).to_string()));
         }
         b'e' => {
             a.take(4)?;
@@ -378,7 +387,7 @@ pub fn forge_dependencies(s: &str) -> Vec<(String, String, bool)> {
 #[cfg(test)]
 pub(crate) mod testing {
     /// A minimal class file: `name` refers to `classes`, holds `strings`, and mentions `utf8` entries.
-    /// `forge` adds an `@Mod` annotation with these string members.
+    /// `forge` adds an `@Mod` annotation with these members (texts, or `true` and `false`).
     pub fn class(name: &str, classes: &[&str], strings: &[&str], utf8: &[&str], forge: Option<&[(&str, &str)]>) -> Vec<u8> {
         let mut pool: Vec<u8> = Vec::new();
         let mut n: u16 = 0;
@@ -417,9 +426,17 @@ pub(crate) mod testing {
             body.extend((members.len() as u16).to_be_bytes());
             for (k, v) in members {
                 let k = utf(&mut pool, &mut n, k);
-                let v = utf(&mut pool, &mut n, v);
+                let (kind, v) = match *v {
+                    "true" | "false" => {
+                        pool.push(3);
+                        pool.extend(((*v == "true") as u32).to_be_bytes());
+                        n += 1;
+                        (b'Z', n)
+                    }
+                    v => (b's', utf(&mut pool, &mut n, v)),
+                };
                 body.extend(k.to_be_bytes());
-                body.push(b's');
+                body.push(kind);
                 body.extend(v.to_be_bytes());
             }
             attrs = vec![0, 1];

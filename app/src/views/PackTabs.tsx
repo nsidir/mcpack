@@ -2,7 +2,7 @@ import { ArrowDownToLine, Bot, Boxes, Camera, ChevronDown, CircleArrowUp, Copy, 
 import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { backend, type ContentKind, type LogLine, type Pack } from "../api";
 import { Badge, Button, copy, Empty, fmt, IconButton, Segmented } from "../components/ui";
-import { agentAction, checkUpdates, isActive, launch, openUrl, pageUrl, plural, useStore } from "../store";
+import { agentAction, checkUpdates, isActive, launch, openUrl, pageUrl, plural, removeContent, useStore } from "../store";
 
 // ------------------------------------------------------------------ content
 
@@ -147,7 +147,7 @@ export function ContentTab({ pack }: { pack: Pack }) {
                   variant="danger"
                   label={c.dependency ? `${c.name} is needed by ${neededBy.get(c.key)?.join(", ") ?? "other content"}` : `Remove ${c.name}`}
                   disabled={busy !== null || c.dependency}
-                  onClick={() => void act(c.key, backend.removeContent(pack.id, c.key), `Removed ${c.name}`)}
+                  onClick={() => void act(c.key, removeContent(pack, c))}
                 >
                   <Trash2 size={13} />
                 </IconButton>

@@ -13,10 +13,13 @@ use crate::error::Error;
 pub const GROUPS: &[(&str, &str, &[&str])] = &[
     ("start", "Orient yourself", &["overview", "help", "app_info", "activity"]),
     ("packs", "Packs", &["pack_list", "pack_init", "pack_show", "pack_delete", "pack_forget", "open_folder", "import_pack", "export_pack"]),
-    ("settings", "Pack settings", &["pack_get", "pack_set", "pack_unset", "profile_show", "config_get", "config_set"]),
+    ("settings", "Pack settings", &["pack_get", "pack_set", "pack_unset", "profile_show", "config_get", "config_set", "shared_settings"]),
     ("content", "Mods and content", &["search_mods", "mod_versions", "pack_add", "pack_remove", "update", "check_updates", "resolve"]),
     ("check", "Check and repair", &["check", "doctor", "diagnose", "repair", "sync", "install"]),
-    ("insight", "Mod graph and runtime diagnostics", &["mod_graph", "mod_usage", "runtime_report", "runtime_sample", "memory_check"]),
+    ("insight", "Mod graph and runtime diagnostics", &["mod_graph", "mod_usage", "runtime_report", "runtime_sample", "memory_check", "benchmark_start", "benchmark_results", "benchmark_stop"]),
+    ("history", "Snapshots and worlds", &["history_list", "history_diff", "history_save", "history_restore", "history_delete", "worlds", "world_check"]),
+    ("bisect", "Find what breaks the game", &["bisect_start", "bisect_status", "bisect_answer", "bisect_stop"]),
+    ("server", "Dedicated server", &["server_export", "server_sync", "server_test", "server_test_stop", "servers"]),
     ("run", "Run the game", &["launch", "stop", "restart", "sessions", "session_status", "wait_ready", "logs", "smoke_test"]),
     ("game", "In-game (needs the agent)", &["world_enter", "world_leave", "game_command", "screenshot", "reload", "agent_call"]),
     ("hot", "Hot reload", &["watch_start", "watch_stop", "watches", "watch_events", "hot_apply"]),
@@ -59,6 +62,10 @@ const TOPICS: &[(&str, &str)] = &[
 - Files that authors only offer on their website (error manual_download): the error lists names and pages; a person downloads them into the Downloads folder or <pack>/manual (mcpack recognizes them by their hash), then launch again. allow_missing=true starts without them.
 - Play/test: launch pack=… [profile] [world=<level id>] (wait=true waits for the title screen) → session_status / logs tail=50 → stop (the game saves and closes itself, which can take a minute in a big world; a launch that still downloads is cancelled).
 - Something broke: diagnose pack=… (log + crash report → problems with fixes) → doctor pack=… (applies fixes, also for the last crash; smoke=true launches the game as well) → check pack=…. repair pack=… replaces damaged files (corrupt jar, broken Java).
+- It worked before, and nothing explains the crash: bisect_start pack=… finds the change that did it. What has changed: history_diff pack=… from=good. Back to how it was: history_restore pack=… id=good. See help topic=history.
+- Before a mod is taken out or the version changes: world_check pack=… without=[<mod>] says what would vanish from the worlds. See help topic=worlds.
+- A server for the pack: server_export → server_test → server_sync. See help topic=server.
+- What a shader or resource pack costs: benchmark_start pack=…. See help topic=benchmark.
 - Is a mod needed / who uses it: mod_usage pack=… (all mods) or mod=<id>; mod_graph for the whole picture. See help topic=insight.
 - Lag, slow start, memory: play (launch), then runtime_report pack=…; while it lags runtime_sample; memory_check twice. See help topic=insight.
 - Change a setting: help topic=pack-settings, then pack_set pack=… path=jvm.memory value=\"6G\".
@@ -76,7 +83,9 @@ const TOPICS: &[(&str, &str)] = &[
 - mods — prefer pack_add/pack_remove; mods[0].version pins an entry
 - profiles.<p>.extends | agent (bool) | options.* | config.* | jvm.* | mods | disable ([ids]) | username — profiles overlay the base pack
 - dev.restart (ask|auto), dev.config_reload (restart|resources|none), dev.hotswap (bool), dev.debounce_ms, dev.no_automation_defaults
-Global launcher settings (not per pack): config_get / config_set key=curseforge_api_key|username|java_path|download_concurrency value=….",
+Global launcher settings (not per pack): config_get / config_set key=curseforge_api_key|username|java_path|download_concurrency|history_limit|share_settings value=….
+- history_limit: automatic snapshots kept for each pack (default 40; 0 = no history).
+- share_settings = true: keys, sound, language, sensitivity and the like are the same in all packs: what is changed in one game is there in the next one that starts. What a pack sets under [options] stays its own. shared_settings shows them, or takes them from one pack.",
     ),
     (
         "hot-reload",
@@ -100,6 +109,44 @@ Runtime (needs a game launched by mcpack with the agent, the default):
 - memory_check now and again after 5+ minutes of standing still: growing objects of one mod, or old_world_kept after changing worlds, is a leak.",
     ),
     (
+        "history",
+        "Every launch, and every change made with mcpack, leaves a snapshot of the pack: pack.toml, pack.lock, mods, configs, options. A file is stored once, so it costs almost nothing.
+- history_list pack=…: newest first, with the `reason`, what it changed, and played.outcome (ok: the game came to its menu with exactly this state; crashed; failed: an error screen).
+- history_diff from=<id|good|latest> [to=now]: mods with their versions, and for every config the settings (keys: key, from, to) and lines that are different. file=<part of a path> shows a file completely.
+- history_restore id=<id|good>: back to it. only=[\"run/default/config/x.toml\"] for single files; worlds=true also brings back the worlds in it, or as the next later snapshot has them. The state before is kept first: `undo` is its id.
+- history_save label=… worlds=[<folder> or \"*\"]: keep the state of now, with worlds. These are never removed automatically.
+Find the change that broke the game:
+- bisect_start pack=… compares with the last snapshot that worked, and starts throw-away copies of the pack with halves of the changes until the culprit is left: a mod, a config file, or several that only fail together. good=<id> compares with another one, good=none searches among all mods.
+- Broken means that the game does not come to its menu. enter_world=true or world=<folder> (a copy of it) for crashes that only happen in a world, play_secs=… if it takes a while there.
+- manual=true for what is no crash: a person looks at each game and says so with bisect_answer outcome=good|bad|skip.
+- It takes about log2(n)+2 launches; one that was stopped goes on with resume=true. Nothing in the pack is changed: take the culprit out with pack_remove, pin the old version with pack_add version=…, or history_restore with `only`.",
+    ),
+    (
+        "worlds",
+        "A world keeps what a mod added only as long as that mod is there, and a newer Minecraft converts a world for good.
+- worlds pack=…: each one with the version and the mods it was last played with; `risk` says why opening it now would change it for good.
+- world_check pack=… [world=…]: reads level.dat and every chunk, chest and inventory, compares that with what the installed mods add, and lists for each mod which blocks, items, entities and dimensions would vanish, and how many. without=[<ids, slugs or files of mods>] answers it before they are removed. Nothing is written.
+- launch ask_worlds=true fails with worlds_at_risk instead of starting a game that would change a world. Ask the player, then launch without it. Without ask_worlds the game starts; the worlds are kept in the history first, and the result has a warning.
+- To change the version of a pack somebody plays: pack_set path=pack.minecraft → world_check → launch. The worlds are kept right before they are converted. If it was no good idea: history_restore id=<the last one on the old version> worlds=true brings back the old version together with them.",
+    ),
+    (
+        "server",
+        "A dedicated server from a pack:
+- server_export pack=… writes <pack>/server: docker-compose.yml, start.sh, start.bat, a README, and data/ with mods, configs, scripts and data packs. Mods that only players need are left out; `mods` says why for each one, and `unsure` where nobody says. server.include and server.exclude in pack.toml (lists of ids) overrule that.
+- accept_eula=true only when the person who runs the server has said that they accept https://aka.ms/MinecraftEULA.
+- server_test pack=… accept_eula=true starts it once in a throw-away folder and sees whether players could join. fix=true leaves out mods that turn out to be for players only, and tries again. server_test_stop ends it.
+- server_sync pack=… target=<folder, user@host:/folder or ssh://user@host:port/folder> dry_run=true first, and show the person what would happen. Mods go to the server; configs go both ways, by what has changed since the last time. What changed on both sides is in `conflicts` until prefer=pack|server. setup=true puts a new server there. Worlds, players and logs are never touched. ssh never asks: the key has to work and the host has to be known.
+- servers pack=…: where it was synced to.",
+    ),
+    (
+        "benchmark",
+        "benchmark_start pack=… measures the game without packs and then with each shader and resource pack, in the same view of the same world (world=<folder>: a copy of that one, where its player stands), in a throw-away copy with the player's settings. A game window opens for some minutes, and the computer should have nothing else to do.
+- rows: fps (average), low (average of the slowest 1 % of the frames: stutter), median_ms, p99_ms, change (-0.4 = 40 % fewer frames than without), vram_mb of the whole graphics card (NVIDIA), more_vram_mb compared with no pack (NVIDIA and AMD; other cards do not say).
+- noise: how far apart two measurements of the same game were. A change that is not bigger says nothing.
+- Shaders need Iris or OptiFine in the pack. packs=[…] for some of them, seconds=… for longer measurements.
+- This is about packs; which mod costs how much is in runtime_report.",
+    ),
+    (
         "testing",
         "smoke_test pack=… [profile=test] [timeout_secs] [world={\"name\":\"test\",\"flat\":true}] [commands=[\"time set day\"]] [screenshot=true] launches, waits for the title screen (optionally enters a world, runs commands, takes a screenshot), stops, and returns `passed` and `outcome` (passed | launch_failed | load_failed: an error screen instead of the title screen | crashed | timeout | world_failed) with a diagnosis on failure. keep_running=true leaves the game up for more calls. For a running game: wait_ready, session_status (agent: title_screen, in_world, fps…), logs grep=… tail=…, screenshot. Use a `test` profile (pack_init creates one) with low render distance for speed.",
     ),
@@ -112,6 +159,7 @@ Runtime (needs a game launched by mcpack with the agent, the default):
 - launch: the game failed to start or crashed — diagnose pack=…, then doctor pack=….
 - manual_download: files that only a person can download are missing — the message lists them with their pages; help topic=workflows says how to go on.
 - agent: the in-game agent is not reachable or the action needs a world — session_status; world_enter for world commands.
+- worlds_at_risk (launch with ask_worlds=true): the game would change worlds for good; details.worlds lists them — ask the player, then launch without ask_worlds. See help topic=worlds.
 - config: missing configuration (e.g. CurseForge key) — config_set.
 - cancelled: somebody stopped it before it was done (stop also cancels a launch that still downloads).
 - interrupted (only in activity): the program that did it ended before it was done.
@@ -162,7 +210,7 @@ pub fn help(args: &Value, defs: &[Value]) -> Result<Value, Error> {
     }))
 }
 
-fn topic_names() -> Vec<&'static str> {
+pub(crate) fn topic_names() -> Vec<&'static str> {
     TOPICS.iter().map(|(t, _)| *t).collect()
 }
 
@@ -177,6 +225,7 @@ pub fn hint(tool: &str, e: &Error) -> Option<String> {
         ("not_found", _) => "overview lists packs, sessions and watches",
         ("invalid", t) => return Some(format!("help tool={t} shows the arguments")),
         ("resolve", _) => "mod_versions id=<slug> pack=<pack> shows the versions compatible with this Minecraft/loader",
+        ("worlds_at_risk", _) => "ask the player; then launch again without ask_worlds. world_check tells block by block what would vanish, history_restore with `good` brings the old mods back",
         ("manual_download", _) => "a person has to download the listed files from their pages (into the Downloads folder or <pack>/manual), then launch again; allow_missing=true starts without them",
         ("launch", _) => "diagnose pack=<pack> explains the failure; doctor pack=<pack> fixes common problems",
         ("agent", _) => "session_status shows whether the game is at the title screen or in a world; world commands need world_enter first",

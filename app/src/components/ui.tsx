@@ -158,7 +158,8 @@ export const fmt = {
   bytes(n: number) {
     if (n < 1024) return `${n} B`;
     if (n < 1024 ** 2) return `${(n / 1024).toFixed(0)} KB`;
-    return `${(n / 1024 ** 2).toFixed(1)} MB`;
+    if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+    return `${(n / 1024 ** 3).toFixed(1)} GB`;
   },
   count(n: number) {
     if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1)}M`;

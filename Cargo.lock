@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "mcpack-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "dirs",
  "flate2",
@@ -831,6 +831,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -843,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "mcpack-mcp"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1524,6 +1525,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

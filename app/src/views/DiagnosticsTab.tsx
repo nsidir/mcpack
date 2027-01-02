@@ -4,6 +4,8 @@ import { backend, type DoctorReport, type Hot, type LeakReport, type ModReport, 
 import { grey, LineChart, PartBar, slot, Stats } from "../components/charts";
 import { Badge, Bar, Button, copy, Empty, fmt, IconButton, Segmented, useNow } from "../components/ui";
 import { examine, type Health, isActive, launch, openFolder, plural, useProfile, useStore } from "../store";
+import { BenchmarkPanel } from "./BenchmarkPanel";
+import { BisectPanel } from "./BisectPanel";
 import { ProblemRow } from "./GraphTab";
 
 const PHASE: Record<PhaseReport["name"], string> = { startup: "Starting", menu: "Menu", world: "In a world", sample: "Sample" };
@@ -207,6 +209,8 @@ export function DiagnosticsTab({ pack }: { pack: Pack }) {
           ) : (
             <Empty icon={<LoaderCircle size={28} strokeWidth={1.5} className="spin" />} title="Reading the last game" />
           )}
+          {error && <BisectPanel pack={pack} />}
+          {error && <BenchmarkPanel pack={pack} />}
         </div>
       </div>
     );
@@ -292,6 +296,7 @@ export function DiagnosticsTab({ pack }: { pack: Pack }) {
               </ul>
             </section>
           )}
+          <BisectPanel pack={pack} />
 
           {rep.kind === "log" ? (
             <Empty
@@ -374,6 +379,7 @@ export function DiagnosticsTab({ pack }: { pack: Pack }) {
               </section>
             </div>
           )}
+          <BenchmarkPanel pack={pack} />
           <p className="faint small">
             {rep.java && `Java ${rep.java} · `}
             {rep.memory.gc.length > 0 && `${rep.memory.gc.join(", ")} · `}

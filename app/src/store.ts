@@ -4,6 +4,9 @@ import {
   type AgentStatus,
   backend,
   type BackendEvent,
+  type Benchmark,
+  type Bisect,
+  type BisectStart,
   type BackendInfo,
   BackendError,
   type CheckReport,
@@ -13,22 +16,26 @@ import {
   type GraphSource,
   type ImportResult,
   type InstanceState,
+  type LaunchOptions,
   type LogLine,
   type LogPart,
   type ManualFile,
   type ModGraph,
   type Pack,
   type PackDetails,
+  type PackFolder,
   parseLog,
   type RepairReport,
+  type TryOutcome,
   type WatchEvent,
   type Work,
+  type WorldAtRisk,
 } from "./api";
 
 export type View = "pack" | "inspect" | "activity" | "settings";
-export type PackTab = "overview" | "content" | "console" | "agent" | "graph" | "diagnostics";
+export type PackTab = "overview" | "content" | "worlds" | "history" | "console" | "agent" | "graph" | "diagnostics" | "server";
 export type Theme = "system" | "dark" | "light";
-export type Dialog = null | "palette" | "add-content" | "new-pack" | "export-pack" | "versions" | "delete-pack" | "missing-files" | "imported";
+export type Dialog = null | "palette" | "add-content" | "new-pack" | "export-pack" | "versions" | "delete-pack" | "missing-files" | "imported" | "worlds-at-risk" | "remove-content";
 
 export interface Toast {
   id: number;
@@ -177,6 +184,16 @@ interface State {
   imported: ImportResult | null;
   /** Files that only a person can download, which keep a pack from starting (dialog "missing-files"). */
   missing: { packId: string; files: ManualFile[] } | null;
+  /** Worlds that the game would change for good, which the player is asked about first (dialog "worlds-at-risk"). */
+  atRisk: { packId: string; worlds: WorldAtRisk[]; opts: LaunchOptions } | null;
+  /** Entry that is about to be removed (dialog "remove-content"). */
+  removing: ContentEntry | null;
+  /** The search for what breaks a pack; `null`: there is none. */
+  bisects: Record<string, Bisect | null | undefined>;
+  benchmarks: Record<string, Benchmark[] | undefined>;
+  /** Snapshot to select when the history opens. */
+  snapshotFocus: string | null;
+  showSnapshot(id: string): void;
   /** Installed entry whose version is being chosen (dialog "versions"). */
   versionTarget: ContentEntry | null;
   pickVersion(entry: ContentEntry): void;
@@ -256,6 +273,15 @@ export const useStore = create<State>((set, get) => ({
   importing: null,
   imported: null,
   missing: null,
+  atRisk: null,
+  removing: null,
+  bisects: {},
+  benchmarks: {},
+  snapshotFocus: null,
+  showSnapshot(id) {
+    set({ snapshotFocus: id });
+    get().setTab("history");
+  },
   graphs: {},
   inspecting: null,
   graphFocus: null,
@@ -509,20 +535,22 @@ export function stateLabel(i?: InstanceState): string {
 const setInstance = (packId: string, state: InstanceState | undefined) => useStore.setState((s) => ({ instances: { ...s.instances, [packId]: state } }));
 
 /** A launch is over: keep what it had to say, and help with files that are missing. */
-function launched(pack: Pack, outcome: { notes?: string[]; error?: unknown }) {
+function launched(pack: Pack, outcome: { notes?: string[]; error?: unknown; opts?: LaunchOptions }) {
   const { error, notes } = outcome;
   const s = useStore.getState();
-  const files = error instanceof BackendError && error.code === "manual_download" ? error.files : undefined;
+  const files = error instanceof BackendError && error.code === "manual_download" ? error.details?.files : undefined;
+  const worlds = error instanceof BackendError && error.code === "worlds_at_risk" ? error.details?.worlds : undefined;
   const cancelled = error instanceof BackendError && error.code === "cancelled";
   useStore.setState((s) => ({
     notes: { ...s.notes, [pack.id]: notes?.length ? notes : undefined },
-    failed: { ...s.failed, [pack.id]: error && !files && !cancelled ? message(error) : undefined },
+    failed: { ...s.failed, [pack.id]: error && !files && !worlds && !cancelled ? message(error) : undefined },
   }));
   if (files?.length) useStore.setState({ missing: { packId: pack.id, files }, dialog: "missing-files" });
+  else if (worlds?.length) useStore.setState({ atRisk: { packId: pack.id, worlds, opts: outcome.opts ?? {} }, dialog: "worlds-at-risk" });
   else if (error) s.report(error);
 }
 
-export async function launch(pack: Pack, allowMissing = false) {
+export async function launch(pack: Pack, opts: LaunchOptions = {}) {
   const s = useStore.getState();
   const before = s.instances[pack.id];
   if (pack.error || isActive(before)) return;
@@ -531,11 +559,11 @@ export async function launch(pack: Pack, allowMissing = false) {
   setInstance(pack.id, { status: "preparing", profile, phase: "resolve", detail: "Preparing to launch" });
   launched(pack, {});
   try {
-    launched(pack, { notes: await backend.launch(pack.id, profile, allowMissing) });
+    launched(pack, { notes: await backend.launch(pack.id, profile, { askWorlds: true, ...opts }) });
   } catch (err) {
     const cur = useStore.getState().instances[pack.id];
     if (cur?.status === "preparing" && cur.pid == null) setInstance(pack.id, before && { ...before, status: before.status === "crashed" ? "crashed" : "stopped" });
-    launched(pack, { error: err });
+    launched(pack, { error: err, opts });
   }
 }
 
@@ -627,6 +655,89 @@ export async function restartGame(pack: Pack) {
   }
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Whether somebody already asks again and again how far something is. */
+const following = new Set<string>();
+
+/** Ask `look` until it says that it is over. */
+async function follow(key: string, look: () => Promise<boolean>) {
+  if (following.has(key)) return;
+  following.add(key);
+  try {
+    while (await look()) await sleep(1500);
+  } catch (err) {
+    useStore.getState().report(err);
+  } finally {
+    following.delete(key);
+  }
+}
+
+const setBisect = (packId: string, b: Bisect | null) => useStore.setState((s) => ({ bisects: { ...s.bisects, [packId]: b } }));
+
+/** Keep what is shown of a search up to date, and say so when it ends. */
+export function followBisect(packId: string) {
+  let before: Bisect["state"] | undefined;
+  return follow(`bisect ${packId}`, async () => {
+    const b = await backend.bisect(packId);
+    setBisect(packId, b);
+    if (before === "running" && b && b.state !== "running") {
+      const name = useStore.getState().packs.find((p) => p.id === packId)?.name ?? "the pack";
+      const { toast } = useStore.getState();
+      if (b.state === "done") toast(b.found?.kind === "culprits" ? "ok" : "info", `${name}: ${b.message}`);
+      else if (b.state === "waiting") toast("info", `${name}: a game starts for you to try. Then say under Diagnostics how it was`);
+      else if (b.state === "failed") toast("error", `${name}: ${b.message}`);
+    }
+    before = b?.state;
+    return b?.state === "running" || b?.state === "waiting";
+  });
+}
+
+/** Search for the change that breaks the game. */
+export async function startBisect(pack: Pack, opts: BisectStart) {
+  const b = await useStore.getState().run(backend.startBisect(pack.id, profileOf(pack), opts));
+  if (!b) return false;
+  setBisect(pack.id, b);
+  void followBisect(pack.id);
+  return true;
+}
+
+export async function answerBisect(pack: Pack, outcome: TryOutcome) {
+  const b = await useStore.getState().run(backend.answerBisect(pack.id, outcome));
+  if (!b) return;
+  setBisect(pack.id, b);
+  void followBisect(pack.id);
+}
+
+/** `forget`: also what it found out. */
+export async function stopBisect(pack: Pack, forget = false) {
+  const s = useStore.getState();
+  await s.run(backend.stopBisect(pack.id, forget));
+  setBisect(pack.id, (await s.run(backend.bisect(pack.id))) ?? null);
+}
+
+export function followBenchmark(packId: string) {
+  return follow(`benchmark ${packId}`, async () => {
+    const list = await backend.benchmarks(packId);
+    useStore.setState((s) => ({ benchmarks: { ...s.benchmarks, [packId]: list } }));
+    return list[0]?.state === "running";
+  });
+}
+
+export async function startBenchmark(pack: Pack, opts: { seconds?: number; world?: string }) {
+  const b = await useStore.getState().run(backend.startBenchmark(pack.id, profileOf(pack), opts));
+  if (!b) return;
+  useStore.setState((s) => ({ benchmarks: { ...s.benchmarks, [pack.id]: [b, ...(s.benchmarks[pack.id] ?? []).filter((x) => x.at_ms !== b.at_ms)] } }));
+  void followBenchmark(pack.id);
+}
+
+/** Remove an entry. When there are worlds that may have something of it, the player sees first what would vanish. */
+export async function removeContent(pack: Pack, entry: ContentEntry) {
+  const s = useStore.getState();
+  const worlds = entry.kind === "mod" || entry.kind === "datapack" ? await backend.worlds(pack.id, profileOf(pack)).catch(() => []) : [];
+  if (worlds.length) useStore.setState({ removing: entry, dialog: "remove-content" });
+  else await s.run(backend.removeContent(pack.id, entry.key), `Removed ${entry.name}`);
+}
+
 export function agentAction(pack: Pack, method: string, params: Record<string, unknown> = {}, ok?: string) {
   return useStore.getState().run(backend.agent(pack.id, method, params), ok);
 }
@@ -655,7 +766,7 @@ export async function deletePack(pack: Pack, files: boolean): Promise<boolean> {
       packs, packId: st.packId === pack.id ? (packs[0]?.id ?? null) : st.packId,
       content: gone(st.content), memory: gone(st.memory), updates: gone(st.updates), instances: gone(st.instances), profiles: gone(st.profiles),
       notes: gone(st.notes), failed: gone(st.failed), health: gone(st.health), work: gone(st.work), logs: gone(st.logs),
-      agent: gone(st.agent), watchEvents: gone(st.watchEvents), repl: gone(st.repl), shots: gone(st.shots),
+      agent: gone(st.agent), watchEvents: gone(st.watchEvents), repl: gone(st.repl), shots: gone(st.shots), bisects: gone(st.bisects), benchmarks: gone(st.benchmarks),
     };
   });
   save("profiles", useStore.getState().profiles);
@@ -675,7 +786,7 @@ export function pageUrl(item: { slug: string; kind: string; source: string }): s
   return null;
 }
 
-export function openFolder(pack: Pack, what: "instance" | "pack" | "manual" = "instance") {
+export function openFolder(pack: Pack, what: PackFolder = "instance") {
   void useStore.getState().run(backend.openFolder(pack.id, profileOf(pack), what));
 }
 

@@ -158,3 +158,23 @@ async fn exact_versions_are_fetched_together() {
     assert_eq!(r.lock().len(), 3);
     assert_eq!(r.server.requests().len(), 2, "{:?}", r.server.requests());
 }
+
+/// Everything that stays is locked, and the loader has an exact version: nobody needs to be asked, and no key.
+#[tokio::test]
+async fn a_mod_can_be_removed_without_a_network() {
+    let r = rig("");
+    let id = |n: u32| format!("[[mods]]\nsource = \"curseforge\"\nid = \"{n}\"\nversion = \"{n}00\"\n\n");
+    let text = format!("[pack]\nname = \"t\"\nminecraft = \"1.12.2\"\nloader = {{ kind = \"forge\", version = \"14.23.5.2860\" }}\n{}{}", id(1), id(2));
+    std::fs::write(r.dir.join("pack.toml"), text).unwrap();
+    let pack = Pack::load(&r.dir).unwrap();
+    let entries = pack.all_specs().into_iter().map(|s| {
+        let (project_id, version_id) = (s.id.clone().unwrap(), s.version_spec().to_string());
+        let (key, sha1) = (format!("curseforge:{project_id}"), Some(util::sha1_bytes(project_id.as_bytes())));
+        LockEntry { key, source: Source::Curseforge, filename: format!("{project_id}.jar"), project_id, version_id, sha1, requested_by: vec![s.resolution_fingerprint()], ..Default::default() }
+    });
+    let lock = LockFile { lock_version: LOCK_VERSION, inputs: pack.resolution_inputs(), minecraft: "1.12.2".into(), loader: LoaderKind::Forge, loader_version: "14.23.5.2860".into(), entries: entries.collect() };
+    lock.save(&r.dir).unwrap();
+    r.l.pack_remove(&r.dir, None, "1", true).await.unwrap();
+    assert_eq!(r.lock().iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["curseforge:2"]);
+    assert!(r.server.requests().is_empty());
+}

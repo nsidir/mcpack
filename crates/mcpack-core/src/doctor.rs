@@ -269,6 +269,9 @@ impl Launcher {
             if fixes.is_empty() {
                 break;
             }
+            if apply && actions.is_empty() {
+                self.remember_state(&dir, "before the repair").await;
+            }
             for (fix, reason) in fixes {
                 tried.insert(fix.clone());
                 after_crash |= apply && of_last_game.iter().any(|p| p.message == reason);

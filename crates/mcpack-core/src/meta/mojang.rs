@@ -192,6 +192,8 @@ pub struct AssetIndexRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionDownloads {
     pub client: Artifact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<Artifact>,
     /// Mojang's ProGuard mappings for the client (1.14.4 – 1.21.11; later versions are not obfuscated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_mappings: Option<Artifact>,

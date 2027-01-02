@@ -2,6 +2,7 @@ import { mockBackend } from "./mock";
 import { nativeBackend } from "./native";
 import type { Backend } from "./types";
 
+export * from "./care";
 export * from "./insight";
 export * from "./log";
 export * from "./types";

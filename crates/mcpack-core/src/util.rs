@@ -136,6 +136,12 @@ pub fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
 
 /// Replace `to` with an independent copy of `from`. The old file is removed, never written to: it can
 /// be a hard link into the shared file store, and writing would change it for every pack.
+/// Is the same in both files? A missing one is never the same.
+pub fn same_content(a: &Path, b: &Path) -> bool {
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
+    size(a).is_some() && size(a) == size(b) && matches!((sha1_file(a), sha1_file(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 pub fn replace_with_copy(from: &Path, to: &Path) -> Result<()> {
     ensure_parent(to)?;
     remove_if_exists(to)?;

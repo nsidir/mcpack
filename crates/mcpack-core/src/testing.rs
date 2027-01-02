@@ -76,6 +76,9 @@ pub struct SmokeOptions {
     /// Also enter a world after reaching the title screen.
     #[serde(default, deserialize_with = "world_or_name")]
     pub world: Option<WorldOptions>,
+    /// Stay in the world this many seconds, to see whether the game gets through them.
+    #[serde(default)]
+    pub play_secs: u64,
     /// Commands to run in the world (requires `world`), outputs are returned.
     #[serde(default, deserialize_with = "one_or_many")]
     pub commands: Vec<String>,
@@ -324,6 +327,9 @@ impl Launcher {
                                 output: r.as_ref().map(lines).unwrap_or_default(),
                                 error: r.err().map(|e| e.to_string()),
                             });
+                        }
+                        if opts.play_secs > 0 {
+                            s.wait_exit(Duration::from_secs(opts.play_secs.min(3600))).await;
                         }
                     }
                     Err(e) => {

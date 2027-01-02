@@ -1,13 +1,16 @@
-import { Activity, Bot, Boxes, Check, CircleAlert, Copy, FolderOpen, Gauge, LoaderCircle, Play, RefreshCw, RotateCw, Square, SquareTerminal, Trash2, Upload, Waypoints } from "lucide-react";
+import { Activity, Bot, Boxes, Check, CircleAlert, Copy, FolderOpen, Gauge, Globe, History, LoaderCircle, Play, RefreshCw, RotateCw, Server, Square, SquareTerminal, Trash2, Upload, Waypoints } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useState } from "react";
 import { backend, type InstanceState, LOADER_LABEL, type Pack, PHASES } from "../api";
 import { Badge, Bar, Button, copy, Dot, Empty, fmt, gb, IconButton, joinPath, Notice, useNow } from "../components/ui";
 import { launch, openFolder, type PackTab, pendingRestart, plural, restartGame, setProfile, stateLabel, stop, useProfile, useStore } from "../store";
 import { DiagnosticsTab } from "./DiagnosticsTab";
 import { GraphTab } from "./GraphTab";
+import { HistoryTab } from "./HistoryTab";
 import { HotReloadPanel } from "./HotReload";
 import { AgentTab, ConsoleTab, ContentTab } from "./PackTabs";
 import { OriginBadge, StatusIcon } from "./Pages";
+import { ServerTab } from "./ServerTab";
+import { WorldsTab } from "./WorldsTab";
 
 /** A pack whose files cannot be read: say why, and leave everything as it is. */
 function BrokenPack({ pack }: { pack: Pack }) {
@@ -64,10 +67,13 @@ function PackPage({ pack }: { pack: Pack }) {
   const tabs: { id: PackTab; label: string; icon: ReactNode; n?: number }[] = [
     { id: "overview", label: "Overview", icon: <Gauge size={14} /> },
     { id: "content", label: "Content", icon: <Boxes size={14} />, n: count },
+    { id: "worlds", label: "Worlds", icon: <Globe size={14} /> },
+    { id: "history", label: "History", icon: <History size={14} /> },
     { id: "console", label: "Console", icon: <SquareTerminal size={14} /> },
     { id: "agent", label: "Agent", icon: <Bot size={14} /> },
     { id: "graph", label: "Mod graph", icon: <Waypoints size={14} /> },
     { id: "diagnostics", label: "Diagnostics", icon: <Activity size={14} /> },
+    { id: "server", label: "Server", icon: <Server size={14} /> },
   ];
 
   return (
@@ -100,10 +106,13 @@ function PackPage({ pack }: { pack: Pack }) {
       </header>
       {tab === "overview" && <Overview pack={pack} instance={instance} />}
       {tab === "content" && <ContentTab pack={pack} />}
+      {tab === "worlds" && <WorldsTab pack={pack} />}
+      {tab === "history" && <HistoryTab pack={pack} />}
       {tab === "console" && <ConsoleTab pack={pack} />}
       {tab === "agent" && <AgentTab pack={pack} />}
       {tab === "graph" && <GraphTab source={source} name={pack.name} />}
       {tab === "diagnostics" && <DiagnosticsTab pack={pack} />}
+      {tab === "server" && <ServerTab pack={pack} />}
     </>
   );
 }

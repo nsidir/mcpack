@@ -6,6 +6,7 @@
 // `tool` uses the same names as `mcpack call <tool>` / MCP tools, so the UI, the CLI and
 // AI agents all drive one surface. This file only adapts result shapes to ./types.ts.
 
+import type { Benchmark, Bisect, HistoryDiff, RestoreReport, ServerPlace, ServerReport, ServerTest, SharedSettings, Snapshot, SyncReport, World, WorldAtRisk, WorldReport } from "./care";
 import type { LeakReport, ModGraph, RuntimeReport, SearchResult, Usage, UsageRow } from "./insight";
 import {
   type ActivityEvent,
@@ -46,8 +47,8 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
   try {
     return await tauri().core.invoke<T>(command, args);
   } catch (err) {
-    const e = err as { code?: string; message?: string; details?: { files?: ManualFile[] } };
-    throw new BackendError(e?.code ?? "other", e?.message ?? String(err), e?.details?.files);
+    const e = err as { code?: string; message?: string; details?: { files?: ManualFile[]; worlds?: WorldAtRisk[] } };
+    throw new BackendError(e?.code ?? "other", e?.message ?? String(err), e?.details);
   }
 }
 
@@ -108,6 +109,33 @@ function summarize(a: RawActivity): string {
       break;
     case "doctor":
       s = result.actions ? `Doctor: ${result.actions.length} ${result.actions.length === 1 ? "fix" : "fixes"}` : "Doctor";
+      break;
+    case "history_save":
+      s = arg("label") ? `Keep “${arg("label")}” in the history` : "Keep the state in the history";
+      break;
+    case "history_restore":
+      s = Array.isArray(a.args?.only) && a.args.only.length ? `Bring back ${(a.args.only as string[]).join(", ")}` : "Go back to a snapshot";
+      break;
+    case "history_delete":
+      s = "Delete snapshots";
+      break;
+    case "world_check":
+      s = arg("world") ? `Check world ${arg("world")}` : "Check the worlds";
+      break;
+    case "bisect_start":
+      s = "Search for what breaks the game";
+      break;
+    case "bisect_answer":
+      s = `Search: ${{ good: "this one works", bad: "the problem is there", skip: "cannot tell" }[arg("outcome")] ?? arg("outcome")}`;
+      break;
+    case "bisect_stop":
+      s = "Stop the search";
+      break;
+    case "benchmark_start":
+      s = "Benchmark shaders and resource packs";
+      break;
+    case "server_sync":
+      s = a.args?.dry_run ? "Compare with the server" : "Sync with the server";
       break;
     case "game_command":
       s = `/${arg("command").replace(/^\//, "")}`;
@@ -252,7 +280,8 @@ export const nativeBackend: Backend = {
   },
   exportPack: (pack, profile, format, out) => call<ExportReport>("export_pack", { pack, profile, format, out }),
   instances: () => invoke<Record<string, InstanceState>>("mcpack_instances"),
-  launch: async (pack, profile, allow_missing = false) => notes(await call("launch", { pack, profile, allow_missing })),
+  launch: async (pack, profile, { allowMissing = false, askWorlds = false } = {}) =>
+    notes(await call("launch", { pack, profile, allow_missing: allowMissing, ask_worlds: askWorlds })),
   async stop(pack, now) {
     await call("stop", { pack, grace_secs: now ? 0 : undefined });
   },
@@ -294,6 +323,47 @@ export const nativeBackend: Backend = {
   async saveConfig(patch) {
     await call("config_set", { config: patch });
   },
+
+  snapshots: (pack) => call<{ snapshots: Snapshot[]; total: number }>("history_list", { pack, limit: 300 }),
+  saveSnapshot: (pack, profile, label, worlds) => call<Snapshot>("history_save", { pack, profile, label, worlds }),
+  historyDiff: (pack, from, to, file) => call<HistoryDiff>("history_diff", { pack, from, to, file }),
+  restoreSnapshot: (pack, id, what = {}) => call<RestoreReport>("history_restore", { pack, id, ...what }),
+  async deleteSnapshots(pack, ids) {
+    await call("history_delete", { pack, ids });
+  },
+  bisect: (pack) => call<Bisect | null>("bisect_status", { pack }),
+  // These go on in the launcher; the UI asks how far they are.
+  startBisect: (pack, profile, opts) => call<Bisect>("bisect_start", { pack, profile, ...opts, wait: false }),
+  answerBisect: (pack, outcome) => call<Bisect>("bisect_answer", { pack, outcome, wait: false }),
+  async stopBisect(pack, forget) {
+    await call("bisect_stop", { pack, forget: !!forget });
+  },
+  worlds: (pack, profile) => call<World[]>("worlds", { pack, profile }),
+  checkWorlds: (pack, profile, world, without) => call<WorldReport[]>("world_check", { pack, profile, world, without }),
+  benchmarks: (pack) => call<Benchmark[]>("benchmark_results", { pack }),
+  startBenchmark: (pack, profile, opts) => call<Benchmark>("benchmark_start", { pack, profile, ...opts, wait: false }),
+  async stopBenchmark(pack) {
+    await call("benchmark_stop", { pack });
+  },
+  servers: (pack) => call<ServerPlace[]>("servers", { pack }),
+  exportServer: (pack, profile, opts) => call<ServerReport>("server_export", { pack, profile, ...opts }),
+  async chooseServerMod(pack, mod, on) {
+    for (const [key, has] of [["include", on === true], ["exclude", on === false]] as const) {
+      const path = `server.${key}`;
+      const list = (await call<string[] | null>("pack_get", { pack, path }).catch(() => null)) ?? [];
+      const next = list.filter((m) => m.toLowerCase() !== mod.toLowerCase());
+      if (has) next.push(mod);
+      if (next.length !== list.length || has) await call("pack_set", { pack, path, value: next });
+    }
+  },
+  syncServer: (pack, profile, opts) => call<SyncReport>("server_sync", { pack, profile, ...opts }),
+  testServer: (pack, profile, opts) => call<ServerTest>("server_test", { pack, profile, ...opts }),
+  async stopServerTest(pack) {
+    await call("server_test_stop", { pack });
+  },
+  sharedSettings: () => call<SharedSettings>("shared_settings"),
+  takeSettings: (pack, profile) => call<SharedSettings>("shared_settings", { take_from: pack, profile }),
+
   async subscribe(fn) {
     await tauri().event.listen<RawEvent>("mcpack://event", (e) => fn(toEvent(e.payload)));
   },

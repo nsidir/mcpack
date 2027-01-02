@@ -1,4 +1,4 @@
-import { Archive, ArrowLeft, ArrowRight, CircleAlert, CircleCheck, Crosshair, FolderOpen, Info, LoaderCircle, Maximize, PinOff, RefreshCw, Search, Shuffle, TriangleAlert, Waypoints, X } from "lucide-react";
+import { Archive, ArrowLeft, ArrowRight, CircleAlert, CircleCheck, Crosshair, FolderOpen, Info, LoaderCircle, Maximize, PinOff, RefreshCw, Search, Shuffle, Trash2, TriangleAlert, Waypoints, X } from "lucide-react";
 import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { backend, GRAPH_EXPORTS, type GraphNode, type GraphSource, type ModGraph, type Problem, type Related, type RelationKind, RELATIONS, type RuntimeReport, type SearchResult, type Usage, type UsageRow, type Verdict } from "../api";
 import { grey, PartBar, slot, Stats } from "../components/charts";
@@ -6,7 +6,7 @@ import { Badge, Button, Empty, fmt, IconButton, Segmented, Switch } from "../com
 import { heat, isLight, OTHER, RELATION_COLOR, SLOTS, tone } from "../graph/colors";
 import { GraphCanvas, type GraphHandle, type LabelMode, type VEdge, type VNode } from "../graph/GraphCanvas";
 import { DEFAULT_FORCES, type Forces } from "../graph/layout";
-import { sourceKey, useStore } from "../store";
+import { removeContent, sourceKey, useStore } from "../store";
 
 type Sub = "graph" | "mods" | "issues" | "insights" | "scan";
 type ColourBy = "cluster" | "kind" | "use" | "cpu";
@@ -166,8 +166,8 @@ export function GraphTab({ source, name }: { source: GraphSource; name: string }
       {state?.error && <div className="note error">{state.error}</div>}
       {sub === "graph" && <GraphView g={g} source={source} name={name} selected={selected} setSelected={setSelected} focus={focus} setFocus={setFocus} />}
       {sub === "mods" && <ModsTable source={source} g={g} onShow={show} />}
-      {sub === "issues" && <Problems list={g.issues} g={g} onShow={show} empty="No problems found: every dependency is there and fits." />}
-      {sub === "insights" && <Problems list={g.insights} g={g} onShow={show} empty="Nothing stands out." />}
+      {sub === "issues" && <Problems list={g.issues} g={g} source={source} onShow={show} empty="No problems found: every dependency is there and fits." />}
+      {sub === "insights" && <Problems list={g.insights} g={g} source={source} onShow={show} empty="Nothing stands out." />}
       {sub === "scan" && <Scan g={g} />}
     </div>
   );
@@ -740,21 +740,57 @@ export const SEVERITY: Record<Problem["severity"], ReactNode> = {
   info: <Info size={15} className="faint" aria-label="Note" />,
 };
 
-export function Problems({ list, g, onShow, empty }: { list: Problem[]; g?: ModGraph; onShow?(id: string): void; empty: string }) {
+/** Libraries that nothing uses any more can go right away. */
+function Leftovers({ p, g, packId }: { p: Problem; g: ModGraph; packId: string }) {
+  const pack = useStore((s) => s.packs.find((x) => x.id === packId));
+  const content = useStore((s) => s.content[packId]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const files = new Map(g.nodes.filter((n) => p.mods?.includes(n.id) && n.file).map((n) => [n.file!.split(/[\\/]/).pop()!, n.name]));
+  // What something in the pack asks for stays as long as that does.
+  const gone = (content ?? []).filter((c) => !c.dependency && c.filename && files.has(c.filename));
+  if (!pack || !gone.length) return null;
+  return (
+    <div className="actions-row" style={{ marginTop: 6 }}>
+      {gone.slice(0, 12).map((c) => (
+        <Button
+          key={c.key}
+          size="sm"
+          disabled={busy !== null}
+          onClick={async () => {
+            setBusy(c.key);
+            await removeContent(pack, c);
+            setBusy(null);
+          }}
+        >
+          {busy === c.key ? <LoaderCircle size={13} className="spin" /> : <Trash2 size={13} />}
+          Remove {c.name}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+export function Problems({ list, g, source, onShow, empty }: { list: Problem[]; g?: ModGraph; source?: GraphSource; onShow?(id: string): void; empty: string }) {
   if (!list.length) return <Empty icon={<CircleCheck size={28} strokeWidth={1.5} />} title={empty} />;
   const known = new Map(g?.nodes.map((n) => [n.id, n.name]));
   return (
     <div className="page-body">
       <ul className="problems">
         {list.map((p, i) => (
-          <ProblemRow key={i} p={p} known={known} onShow={onShow} />
+          <ProblemRow
+            key={i}
+            p={p}
+            known={known}
+            onShow={onShow}
+            extra={g && source && "pack" in source && p.kind === "unused_library" ? <Leftovers p={p} g={g} packId={source.pack} /> : undefined}
+          />
         ))}
       </ul>
     </div>
   );
 }
 
-export const ProblemRow = memo(function ProblemRow({ p, known, onShow }: { p: Problem; known?: Map<string, string>; onShow?(id: string): void }) {
+export const ProblemRow = memo(function ProblemRow({ p, known, onShow, extra }: { p: Problem; known?: Map<string, string>; onShow?(id: string): void; extra?: ReactNode }) {
   return (
     <li>
       {SEVERITY[p.severity]}
@@ -780,6 +816,7 @@ export const ProblemRow = memo(function ProblemRow({ p, known, onShow }: { p: Pr
             ))}
           </div>
         )}
+        {extra}
       </div>
     </li>
   );

@@ -14,6 +14,8 @@
 
 pub mod agent;
 pub mod cfpack;
+pub mod benchmark;
+pub mod bisect;
 pub mod check;
 pub mod config;
 pub mod diagnose;
@@ -21,11 +23,15 @@ pub mod doctor;
 pub mod events;
 pub mod graph;
 pub mod guide;
+pub mod history;
 pub mod hotswap;
 pub mod import;
 pub mod registry;
 pub mod repair;
 pub mod runtime;
+pub mod prefs;
+pub mod scratch;
+pub mod server;
 pub mod tools;
 pub mod error;
 pub mod export;
@@ -35,6 +41,7 @@ pub mod instance;
 pub mod launch;
 pub mod meta;
 pub mod mrpack;
+pub mod nbt;
 pub mod pack;
 pub mod paths;
 pub mod process;
@@ -46,6 +53,7 @@ mod test_server;
 pub mod util;
 pub mod watch;
 pub mod world;
+pub mod worlds;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -102,6 +110,8 @@ pub struct Launcher {
     graphs: Arc<Mutex<HashMap<PathBuf, Arc<graph::Graph>>>>,
     /// Held while a graph is built, so that a second request for it waits instead of building it again.
     graph_build: Arc<tokio::sync::Mutex<()>>,
+    /// Work in throw-away copies of instances.
+    jobs: scratch::Jobs,
 }
 
 /// The right to change a pack and its instances, for as long as this lives.
@@ -219,6 +229,7 @@ impl Launcher {
             pack_locks: Arc::new(Mutex::new(HashMap::new())),
             graphs: Arc::new(Mutex::new(HashMap::new())),
             graph_build: Arc::default(),
+            jobs: Arc::default(),
         })
     }
 
@@ -374,6 +385,7 @@ impl Launcher {
         let _g = self.lock_pack(&dir).await?;
         let mut ed = PackEditor::open(&dir)?;
         ed.set(&edit::parse_path(path)?, value)?;
+        self.remember_state(&dir, &format!("before changing {path}")).await;
         ed.save()?;
         Ok(EditResult { pack: self.pack_show(&dir)?, resolve: None, replaced: None, removed: None })
     }
@@ -383,6 +395,7 @@ impl Launcher {
         let _g = self.lock_pack(&dir).await?;
         let mut ed = PackEditor::open(&dir)?;
         let removed = ed.unset(&edit::parse_path(path)?)?;
+        self.remember_state(&dir, &format!("before changing {path}")).await;
         ed.save()?;
         Ok(EditResult { pack: self.pack_show(&dir)?, resolve: None, replaced: None, removed: Some(removed as usize) })
     }
@@ -395,6 +408,7 @@ impl Launcher {
         let names = names_of(&dir, &format!("{}:{}", spec.source.as_str(), spec.ident()))?;
         let mut ed = PackEditor::open(&dir)?;
         let replaced = ed.add_mod(profile, &spec, &names)?;
+        self.remember_state(&dir, &format!("before {} {}", if replaced { "changing" } else { "adding" }, spec.ident())).await;
         let report = self.save_edit(&dir, ed, resolve.then(|| UpdatePolicy { all: false, only: vec![spec.ident()] })).await?;
         Ok(EditResult { pack: self.pack_show(&dir)?, resolve: report, replaced: Some(replaced), removed: None })
     }
@@ -420,6 +434,8 @@ impl Launcher {
                 true => Error::NotFound(format!("no mod matching '{ident}' in {}", profile.unwrap_or("this pack"))),
             });
         }
+        let name = LockFile::load(&dir)?.and_then(|l| l.entries.into_iter().find(|e| e.matches_ident(ident))).map_or_else(|| ident.to_string(), |e| e.name);
+        self.remember_state(&dir, &format!("before removing {name}")).await;
         let report = self.save_edit(&dir, ed, resolve.then(UpdatePolicy::default)).await?;
         Ok(EditResult { pack: self.pack_show(&dir)?, resolve: report, replaced: None, removed: Some(removed) })
     }
@@ -470,6 +486,8 @@ impl Launcher {
         if let Some((id, _)) = names.iter().find(|(id, n)| !known.contains(id) && n.len() == 1) {
             return Err(Error::NotFound(format!("'{id}' in this pack")));
         }
+        let what = if ids.is_empty() { "everything".to_string() } else { ids.join(", ") };
+        self.remember_state(&dir, &format!("before updating {what}")).await;
         let policy = UpdatePolicy { all: ids.is_empty(), only: ids.clone() };
         Ok(self.save_edit(&dir, ed, Some(policy)).await?.expect("asked to resolve"))
     }
@@ -499,6 +517,7 @@ impl Launcher {
             let spec = ModSpec { source: entry.source, id, filename: Some(new.to_string()), ..Default::default() };
             ed.add_mod(None, &spec, &names)?;
         }
+        self.remember_state(&dir, &format!("before renaming {old}")).await;
         Ok(self.save_edit(&dir, ed, Some(UpdatePolicy::default())).await?.expect("asked to resolve"))
     }
 
@@ -507,6 +526,7 @@ impl Launcher {
     pub async fn resolve(&self, dir: &Path, policy: UpdatePolicy) -> Result<ResolveReport> {
         let dir = Self::norm(dir);
         let _g = self.lock_pack(&dir).await?;
+        self.remember_state(&dir, if policy.all || !policy.only.is_empty() { "before updating" } else { "before resolving" }).await;
         self.resolve_inner(&dir, policy).await
     }
 
@@ -877,6 +897,11 @@ impl Launcher {
                 let n = value.parse().ok().filter(|n| (1..=64).contains(n));
                 c.download_concurrency = n.ok_or_else(|| Error::Invalid("download_concurrency must be a number from 1 to 64".into()))?
             }
+            "history_limit" => {
+                let n = value.parse().ok().filter(|n| *n <= 1000);
+                c.history_limit = n.ok_or_else(|| Error::Invalid("history_limit must be a number from 0 (no history) to 1000".into()))?
+            }
+            "share_settings" => c.share_settings = value.parse().map_err(|_| Error::Invalid("share_settings must be true or false".into()))?,
             other => return Err(Error::Invalid(format!("unknown config key '{other}'"))),
         }
         c.save(&self.ctx.paths)?;

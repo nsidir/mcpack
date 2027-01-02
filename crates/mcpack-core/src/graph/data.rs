@@ -33,6 +33,8 @@ pub struct DataScan {
     pub conditions: BTreeMap<String, Vec<String>>,
     /// Ids named by loot tables, world generation and similar: (id, file).
     pub other: Vec<(String, String)>,
+    /// Blocks that world generation puts into the ground: (block, file).
+    pub ores: Vec<(String, String)>,
     /// Item / block ids this pack of files defines (from its models and names).
     pub items: BTreeSet<String>,
     /// Files placed in some namespace: `data/minecraft/recipe/stick.json`.
@@ -205,6 +207,13 @@ impl DataScan {
             }
             "advancement" | "advancements" => {}
             _ => {
+                if dir == "worldgen" && parts[3] == "configured_feature" && v["type"].as_str().is_some_and(|t| t.ends_with("ore")) {
+                    for t in v["config"]["targets"].as_array().into_iter().flatten() {
+                        if let Some(block) = t["state"]["Name"].as_str().filter(|b| is_id(b)) {
+                            self.ores.push((block.to_string(), path.to_string()));
+                        }
+                    }
+                }
                 let mut r = Recipe::default();
                 walk_ids(&v, false, &mut r);
                 for id in r.inputs.into_iter().chain(r.outputs) {
@@ -280,6 +289,15 @@ mod tests {
         d.add("assets/a/lang/en_us.json", br#"{"item.a.gear":"Gear","item.a.gear.tooltip":"x","block.a.press":"Press","gui.a.x":"X"}"#);
         d.add("assets/old/lang/en_us.lang", b"item.old.wrench.name=Wrench\ntile.machine.name=Machine\nitemGroup.old=Old\n");
         assert_eq!(d.items.iter().cloned().collect::<Vec<_>>(), ["a:gear", "a:press", "old:machine", "old:wrench"]);
+    }
+
+    #[test]
+    fn ores_in_the_ground() {
+        let mut d = DataScan::default();
+        let f = "data/a/worldgen/configured_feature/tin.json";
+        d.add(f, br#"{"type":"minecraft:ore","config":{"size":9,"targets":[{"target":{"tag":"minecraft:stone_ore_replaceables"},"state":{"Name":"a:tin_ore"}}]}}"#);
+        d.add("data/a/worldgen/configured_feature/tree.json", br#"{"type":"minecraft:tree","config":{"targets":[{"state":{"Name":"a:log"}}]}}"#);
+        assert_eq!(d.ores, [("a:tin_ore".to_string(), f.to_string())]);
     }
 
     #[test]

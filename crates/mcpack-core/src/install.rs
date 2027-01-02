@@ -117,6 +117,12 @@ async fn vanilla_json(ctx: &Ctx, mc: &str) -> Result<VersionJson> {
     Ok(serde_json::from_str(&text)?)
 }
 
+/// The program of a dedicated server.
+pub(crate) async fn server_jar(ctx: &Ctx, mc: &str) -> Result<mojang::Artifact> {
+    let v = vanilla_json(ctx, mc).await?;
+    v.downloads.and_then(|d| d.server).ok_or_else(|| Error::NotFound(format!("a server for Minecraft {mc}")))
+}
+
 /// Mojang changes version files now and then (newer libraries for old versions), and a damaged one may
 /// still be readable: when theirs is another one, it is downloaded again the next time it is needed.
 async fn refresh_vanilla_json(ctx: &Ctx, mc: &str) {

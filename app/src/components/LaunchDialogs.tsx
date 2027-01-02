@@ -1,6 +1,6 @@
 // What stands between a pack and the game: how an import went, and files that only a person can download.
 
-import { CircleCheck, ExternalLink, FolderOpen, KeyRound, Play } from "lucide-react";
+import { CircleCheck, ExternalLink, FolderOpen, KeyRound, Play, TriangleAlert } from "lucide-react";
 import { LOADER_LABEL, type ManualFile } from "../api";
 import { enterKey, launch, openFolder, openUrl, plural, usePack, useStore } from "../store";
 import { Button, Modal } from "./ui";
@@ -43,7 +43,7 @@ export function MissingFilesDialog() {
   if (!missing || pack?.id !== missing.packId) return null;
   const go = (without: boolean) => {
     close();
-    void launch(pack, without);
+    void launch(pack, { allowMissing: without });
   };
   const n = missing.files.length;
   return (
@@ -137,6 +137,62 @@ export function ImportedDialog() {
             Launch
           </Button>
         )}
+      </div>
+    </Modal>
+  );
+}
+
+/** The game would change worlds for good: the player is asked once about each. */
+export function WorldsAtRiskDialog() {
+  const isOpen = useStore((s) => s.dialog === "worlds-at-risk");
+  const risk = useStore((s) => s.atRisk);
+  const pack = usePack();
+  const close = () => useStore.getState().dialog === "worlds-at-risk" && useStore.getState().open(null);
+  if (!risk || pack?.id !== risk.packId) return null;
+  const to = (tab: "worlds" | "history") => {
+    close();
+    useStore.getState().setTab(tab);
+  };
+  const n = risk.worlds.length;
+  const open = risk.worlds.filter((w) => !w.kept);
+  return (
+    <Modal open={isOpen} onClose={close} label="Worlds at risk" title={n === 1 ? "A world would change for good" : `${n} worlds would change for good`} style={{ width: 540 }}>
+      <div className="modal-body scroll">
+        <ul className="risks selectable">
+          {risk.worlds.map((w) => (
+            <li key={w.id}>
+              <TriangleAlert size={15} className="tone-warn" />
+              <span>
+                “{w.name}” {w.risk}.
+              </span>
+            </li>
+          ))}
+        </ul>
+        <p className="muted">
+          {open.length === 0
+            ? `That only happens when you open ${n === 1 ? "it" : "them"}. mcpack keeps ${n === 1 ? "it" : "them"} in the history as ${n === 1 ? "it is" : "they are"} now, so you can go back.`
+            : `That only happens when you open ${n === 1 ? "it" : "them"}. ${open.map((w) => w.name).join(", ")} ${open.length === 1 ? "is" : "are"} too big to be kept by itself: make a copy first, under Worlds.`}
+        </p>
+      </div>
+      <div className="modal-foot">
+        <Button variant="ghost" title="Go back to the mods it was played with" onClick={() => to("history")}>
+          History
+        </Button>
+        <Button variant="ghost" title="Look what exactly would vanish" onClick={() => to("worlds")}>
+          Look at the {n === 1 ? "world" : "worlds"}
+        </Button>
+        <span className="grow" />
+        <Button onClick={close}>Cancel</Button>
+        <Button
+          variant="primary"
+          onClick={() => {
+            close();
+            void launch(pack, { ...risk.opts, askWorlds: false });
+          }}
+        >
+          <Play size={13} fill="currentColor" />
+          Launch anyway
+        </Button>
       </div>
     </Modal>
   );

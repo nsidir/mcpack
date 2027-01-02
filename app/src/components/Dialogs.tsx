@@ -10,6 +10,8 @@ import {
   ExternalLink,
   Trash2,
   Gauge,
+  Globe,
+  History,
   LoaderCircle,
   Monitor,
   Moon,
@@ -23,6 +25,7 @@ import {
   RotateCw,
   ScanSearch,
   Search,
+  Server,
   Settings,
   Square,
   SquareTerminal,
@@ -86,10 +89,13 @@ function useCommands(): Command[] {
       out.push(
         { id: "t1", group: "Go to", label: "Overview", icon: <Gauge size={15} />, keys: ["Ctrl", "1"], run: () => s.setTab("overview") },
         { id: "t2", group: "Go to", label: "Content", icon: <Boxes size={15} />, keys: ["Ctrl", "2"], run: () => s.setTab("content") },
-        { id: "t3", group: "Go to", label: "Console", icon: <SquareTerminal size={15} />, keys: ["Ctrl", "3"], run: () => s.setTab("console") },
-        { id: "t4", group: "Go to", label: "Agent", icon: <Bot size={15} />, keys: ["Ctrl", "4"], run: () => s.setTab("agent") },
-        { id: "t5", group: "Go to", label: "Mod graph", icon: <Waypoints size={15} />, keys: ["Ctrl", "5"], run: () => s.setTab("graph") },
-        { id: "t6", group: "Go to", label: "Diagnostics", icon: <Activity size={15} />, keys: ["Ctrl", "6"], run: () => s.setTab("diagnostics") },
+        { id: "t7", group: "Go to", label: "Worlds", icon: <Globe size={15} />, keys: ["Ctrl", "3"], run: () => s.setTab("worlds") },
+        { id: "t8", group: "Go to", label: "History", icon: <History size={15} />, keys: ["Ctrl", "4"], run: () => s.setTab("history") },
+        { id: "t3", group: "Go to", label: "Console", icon: <SquareTerminal size={15} />, keys: ["Ctrl", "5"], run: () => s.setTab("console") },
+        { id: "t4", group: "Go to", label: "Agent", icon: <Bot size={15} />, keys: ["Ctrl", "6"], run: () => s.setTab("agent") },
+        { id: "t5", group: "Go to", label: "Mod graph", icon: <Waypoints size={15} />, keys: ["Ctrl", "7"], run: () => s.setTab("graph") },
+        { id: "t6", group: "Go to", label: "Diagnostics", icon: <Activity size={15} />, keys: ["Ctrl", "8"], run: () => s.setTab("diagnostics") },
+        { id: "t9", group: "Go to", label: "Server", icon: <Server size={15} />, keys: ["Ctrl", "9"], run: () => s.setTab("server") },
       );
     }
     out.push(

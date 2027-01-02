@@ -72,7 +72,7 @@ impl LoaderKind {
         matches!(self, LoaderKind::Fabric | LoaderKind::Quilt)
     }
 
-    fn fabric_meta_base(&self) -> Option<&'static str> {
+    pub(crate) fn fabric_meta_base(&self) -> Option<&'static str> {
         match self {
             LoaderKind::Fabric => Some("https://meta.fabricmc.net/v2"),
             LoaderKind::Quilt => Some("https://meta.quiltmc.org/v3"),

@@ -139,7 +139,7 @@ pub fn apply(path: &Path, base: Option<&Path>, w: &Wanted, dry_run: bool) -> Res
     Ok(true)
 }
 
-fn set(lines: &mut Vec<(String, String)>, k: &str, v: String) {
+pub(crate) fn set(lines: &mut Vec<(String, String)>, k: &str, v: String) {
     match lines.iter_mut().find(|(lk, _)| lk == k) {
         Some(l) => l.1 = v,
         None => lines.push((k.to_string(), v)),

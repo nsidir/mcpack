@@ -25,6 +25,28 @@ pub struct PackFile {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default, skip_serializing_if = "DevSettings::is_default")]
     pub dev: DevSettings,
+    /// For the dedicated server that goes with the pack.
+    #[serde(default, skip_serializing_if = "ServerSettings::is_default")]
+    pub server: ServerSettings,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerSettings {
+    /// Mods (ids, slugs, file names) that belong on the server although it does not look like it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Mods that do not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// For the server's Java, e.g. `6G` (default 4G).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+}
+
+impl ServerSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl PackFile {
@@ -157,6 +179,14 @@ pub enum ModKind {
 }
 
 impl ModKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModKind::Mod => "mod",
+            ModKind::Resourcepack => "resourcepack",
+            ModKind::Shaderpack => "shaderpack",
+            ModKind::Datapack => "datapack",
+        }
+    }
     /// Directory inside the instance.
     pub fn dir(&self) -> &'static str {
         match self {

@@ -22,7 +22,8 @@ use crate::resolve::ManualDownload;
 use crate::util;
 use crate::Ctx;
 
-use files::{Hashes, ManualFiles, Stamp};
+use files::ManualFiles;
+pub(crate) use files::{Hashes, Stamp};
 
 const STATE_FILE: &str = ".mcpack/state.json";
 
@@ -127,12 +128,17 @@ pub fn agent_enabled(pack: &Pack, profile: &str, override_: Option<bool>) -> Res
     Ok(override_.unwrap_or(eff.agent))
 }
 
+/// The files that mcpack put into an instance: path in it → SHA-1.
+pub(crate) fn managed_files(inst: &Path) -> BTreeMap<String, String> {
+    let state: Option<InstanceState> = std::fs::read(inst.join(STATE_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    state.map(|s| s.files).unwrap_or_default()
+}
+
 /// Delete files that mcpack put into an instance and that are not what they were any more; the next sync
 /// brings them back. Returns their names.
 pub(crate) fn remove_damaged(inst: &Path) -> Result<Vec<String>> {
-    let state: Option<InstanceState> = std::fs::read(inst.join(STATE_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let mut names = Vec::new();
-    for (rel, sha1) in state.into_iter().flat_map(|s| s.files) {
+    for (rel, sha1) in managed_files(inst) {
         let path = inst.join(&rel);
         if path.is_file() && util::sha1_file(&path).ok().as_deref() != Some(sha1.as_str()) {
             util::remove_if_exists(&path)?;

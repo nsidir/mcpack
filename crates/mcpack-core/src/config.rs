@@ -21,6 +21,10 @@ pub struct GlobalConfig {
     pub download_concurrency: usize,
     /// Prefer this Java executable over Mojang-provided runtimes.
     pub java_path: Option<String>,
+    /// Snapshots that are kept of every pack, besides those made by hand (0: make none).
+    pub history_limit: usize,
+    /// Keys, sound and language that are changed in one pack are changed in all of them.
+    pub share_settings: bool,
     /// Why `config.toml` was not used, if it cannot be read.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -35,6 +39,8 @@ impl Default for GlobalConfig {
             username: "Player".into(),
             download_concurrency: 24,
             java_path: None,
+            history_limit: crate::history::DEFAULT_LIMIT,
+            share_settings: false,
             problem: None,
         }
     }

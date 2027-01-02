@@ -581,6 +581,11 @@ pub fn scan(instance: &Path, loader: LoaderKind, minecraft: &str) -> Scan {
     out
 }
 
+/// What a single mod file says about itself.
+pub(crate) fn mod_meta(path: &Path, name: &str, loader: LoaderKind, old: bool) -> Option<ModMeta> {
+    read_mod_file(path, name, loader, old).ok()?.meta
+}
+
 fn read_mod_file(path: &Path, name: &str, loader: LoaderKind, old: bool) -> std::result::Result<ModFile, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut zip = Zip::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;

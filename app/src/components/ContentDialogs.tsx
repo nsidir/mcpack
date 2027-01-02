@@ -2,9 +2,10 @@
 // installed entries, the custom file/URL form, and the delete-pack confirmation.
 
 import { type FormEvent, useEffect, useState } from "react";
-import { ExternalLink, FolderOpen, LoaderCircle, Plus, Trash2 } from "lucide-react";
-import { backend, type ContentKind, type ContentRef, LOADER_LABEL, type Pack, type VersionSummary } from "../api";
-import { deletePack, isActive, isManaged, openUrl, pageUrl, usePack, useStore } from "../store";
+import { CircleCheck, ExternalLink, FolderOpen, LoaderCircle, Plus, Trash2 } from "lucide-react";
+import { backend, type ContentKind, type ContentRef, LOADER_LABEL, type Pack, type VersionSummary, type WorldReport } from "../api";
+import { deletePack, isActive, isManaged, openUrl, pageUrl, profileOf, usePack, useStore } from "../store";
+import { LossRow } from "../views/WorldsTab";
 import { Badge, Button, Modal } from "./ui";
 
 // ----------------------------------------------------------------- versions
@@ -288,6 +289,88 @@ export function DeletePackDialog() {
           </Button>
         </div>
       </form>
+    </Modal>
+  );
+}
+
+// ------------------------------------------------------------ removing a mod
+
+/** Before a mod goes: what of it is in the worlds? */
+export function RemoveContentDialog() {
+  const isOpen = useStore((s) => s.dialog === "remove-content");
+  const entry = useStore((s) => s.removing);
+  const pack = usePack();
+  const { run, open } = useStore.getState();
+  const [reports, setReports] = useState<WorldReport[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const close = () => useStore.getState().dialog === "remove-content" && open(null);
+
+  useEffect(() => {
+    if (!isOpen || !entry || !pack) return;
+    let stale = false;
+    setReports(null);
+    setFailed(false);
+    // Once with it and once without: a world may miss other things already.
+    const look = (without: string[]) => backend.checkWorlds(pack.id, profileOf(pack), undefined, without);
+    void Promise.all([look([entry.key]), look([])]).then(
+      ([after, now]) => {
+        if (stale) return;
+        const known = (r: WorldReport) => new Set(now.find((n) => n.world.id === r.world.id)?.losses.map((l) => l.namespace));
+        setReports(after.map((r) => ({ ...r, losses: r.losses.filter((l) => !known(r).has(l.namespace)) })).filter((r) => r.losses.length));
+      },
+      () => !stale && setFailed(true),
+    );
+    return () => {
+      stale = true;
+    };
+  }, [isOpen, entry, pack?.id]);
+
+  if (!entry || !pack) return null;
+  const remove = async () => {
+    setBusy(true);
+    await run(backend.removeContent(pack.id, entry.key), `Removed ${entry.name}`);
+    setBusy(false);
+    close();
+  };
+  const loses = !!reports?.length;
+  return (
+    <Modal open={isOpen} onClose={close} label="Remove" title={`Remove ${entry.name}?`} style={{ width: 520 }}>
+      <div className="modal-body scroll">
+        {!reports && !failed ? (
+          <p className="row muted" role="status">
+            <LoaderCircle size={14} className="spin" /> Looking through your worlds for what it added…
+          </p>
+        ) : failed ? (
+          <p className="muted">Your worlds could not be looked through. If it added blocks or items, they vanish from worlds you open without it.</p>
+        ) : loses ? (
+          <>
+            <p>When you open {reports!.length === 1 ? "this world" : "these worlds"} without it, this vanishes for good:</p>
+            {reports!.map((r) => (
+              <div key={r.world.id} className="world-box">
+                <h3>{r.world.name}</h3>
+                {r.losses.map((l) => (
+                  <LossRow key={l.namespace} l={l} />
+                ))}
+              </div>
+            ))}
+          </>
+        ) : (
+          <p className="row">
+            <CircleCheck size={15} className="tone-ok" /> None of your worlds has anything of it.
+          </p>
+        )}
+        <p className="faint small">The state before is in the history, and mcpack asks again before a game changes a world.</p>
+      </div>
+      <div className="modal-foot">
+        <Button variant="ghost" onClick={close}>
+          Cancel
+        </Button>
+        <Button variant="danger" className={loses ? "solid" : ""} disabled={busy} onClick={() => void remove()}>
+          {busy ? <LoaderCircle size={13} className="spin" /> : <Trash2 size={13} />}
+          {loses ? "Remove anyway" : "Remove"}
+        </Button>
+      </div>
     </Modal>
   );
 }

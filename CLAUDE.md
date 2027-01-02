@@ -16,6 +16,12 @@ desktop UI (`app/`, Tauri 2 + React; its `src-tauri` is a standalone crate).
   has labels and colours for them in `api/insight.ts` and `graph/colors.ts`.
 - Runtime diagnostics: the agent (`Recorder`, `Sampler`, `Memory`) only writes raw stacks and numbers; `core/src/runtime/` does all
   attribution (`blame`), findings and leak comparison, so old recordings profit from fixes.
+- History (`core/src/history.rs`, `<pack>/.mcpack/history`): `Launcher::remember_state` before everything that changes a pack; a new
+  tool that changes one has to call it. Snapshots are trees of content hashes; `history/diff.rs` reads configs as settings.
+- Searches, benchmarks and server tests run in throw-away copies under `<home>/scratch` (`scratch.rs`): never touch the player's
+  instance or worlds from there, and keep them out of what the app shows as games (`Launcher::is_scratch`).
+- Worlds (`worlds.rs`, `nbt.rs`) are only ever read. What the installed mods add comes from `graph::data`.
+- Server: `server/side.rs` decides which mods go along, `server/sync.rs` what moves where; both are pure functions with tests.
 - App shell: `app/src-tauri/src/bridge.rs` computes the state of every game from what the core reports; events only trigger it.
 - Agent tasks on the client before 1.13 run under the lock of the game's task list: call `Game.letOthersIn` before anything
   that waits for another thread (opening/leaving worlds), or the game deadlocks.

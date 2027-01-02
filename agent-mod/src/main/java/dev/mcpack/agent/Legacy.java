@@ -263,6 +263,7 @@ final class Legacy {
                 enable.add(id.startsWith("file/") ? id.substring(5) : id);
             }
         }
+        final boolean only = Boolean.TRUE.equals(p.get("only"));
         final Object mc = g.requireMc();
         Object selected = on(mc, new Callable<Object>() {
             @Override
@@ -271,8 +272,9 @@ final class Legacy {
                 g.call(repo, "updateRepositoryEntriesAll");
                 Object settings = g.get(mc, "gameSettings");
                 List<String> names = (List<String>) g.get(settings, "resourcePacks");
-                if (!enable.isEmpty()) {
-                    List<Object> chosen = new ArrayList<Object>((List<Object>) g.call(repo, "getRepositoryEntries"));
+                if (only) names.clear();
+                if (!enable.isEmpty() || only) {
+                    List<Object> chosen = only ? new ArrayList<Object>() : new ArrayList<Object>((List<Object>) g.call(repo, "getRepositoryEntries"));
                     for (Object entry : (List<Object>) g.call(repo, "getRepositoryEntriesAll")) {
                         String name = String.valueOf(g.call(entry, "getResourcePackName"));
                         if (enable.contains(name) && !chosen.contains(entry)) {

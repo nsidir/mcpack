@@ -2,8 +2,8 @@ import { CircleAlert, Package } from "lucide-react";
 import { useEffect } from "react";
 import { backend } from "./api";
 import { AddContentDialog, CommandPalette, ExportPackDialog, NewPackDialog } from "./components/Dialogs";
-import { DeletePackDialog, VersionDialog } from "./components/ContentDialogs";
-import { ImportedDialog, MissingFilesDialog } from "./components/LaunchDialogs";
+import { DeletePackDialog, RemoveContentDialog, VersionDialog } from "./components/ContentDialogs";
+import { ImportedDialog, MissingFilesDialog, WorldsAtRiskDialog } from "./components/LaunchDialogs";
 import { Sidebar, StatusBar, Titlebar, Toasts } from "./components/Shell";
 import { Button, Empty } from "./components/ui";
 import { importPack, launch, type PackTab, usePack, useStore } from "./store";
@@ -11,7 +11,7 @@ import { InspectPage } from "./views/GraphTab";
 import { PackView } from "./views/PackView";
 import { ActivityPage, SettingsPage } from "./views/Pages";
 
-const TABS: PackTab[] = ["overview", "content", "console", "agent", "graph", "diagnostics"];
+const TABS: PackTab[] = ["overview", "content", "worlds", "history", "console", "agent", "graph", "diagnostics", "server"];
 
 function useTheme() {
   const theme = useStore((s) => s.theme);
@@ -43,7 +43,7 @@ function useShortcuts() {
       } else if (e.key === "Enter" && pack) {
         e.preventDefault();
         void launch(pack);
-      } else if (e.key >= "1" && e.key <= "6" && pack) {
+      } else if (e.key >= "1" && e.key <= "9" && pack) {
         e.preventDefault();
         s.setTab(TABS[Number(e.key) - 1]);
       }
@@ -124,6 +124,8 @@ export function App() {
       <DeletePackDialog />
       <MissingFilesDialog />
       <ImportedDialog />
+      <WorldsAtRiskDialog />
+      <RemoveContentDialog />
       <Toasts />
     </div>
   );

@@ -1,6 +1,24 @@
 // Domain types for the UI. These mirror what mcpack-core exposes through its tools
 // (`mcpack call <tool>` / MCP `tools/call`). Field names follow the backend's JSON.
 
+import type {
+  Benchmark,
+  Bisect,
+  BisectStart,
+  HistoryDiff,
+  RestoreReport,
+  ServerPlace,
+  ServerReport,
+  ServerTest,
+  SharedSettings,
+  Snapshot,
+  SyncOptions,
+  SyncReport,
+  TryOutcome,
+  World,
+  WorldAtRisk,
+  WorldReport,
+} from "./care";
 import type { GraphSource, LeakReport, ModGraph, Problem, RuntimeReport, SearchResult, Usage, UsageRow } from "./insight";
 import type { RawLine } from "./log";
 
@@ -75,6 +93,7 @@ export interface ContentEntry {
   dependency: boolean;
   /** Keys of the entries it needs. */
   deps?: string[];
+  filename?: string;
   /** Its author only allows downloads from the project page. */
   manual?: boolean;
   /** The pack asks for exactly this version. */
@@ -278,6 +297,10 @@ export interface GlobalConfig {
   username: string;
   download_concurrency: number;
   java_path: string | null;
+  /** Snapshots that mcpack makes by itself and keeps for each pack; 0: none. */
+  history_limit: number;
+  /** Keys, volume, language and the like are the same in all packs. */
+  share_settings: boolean;
   /** config.toml could not be read, so the defaults are used. */
   problem?: string;
 }
@@ -312,11 +335,17 @@ export class BackendError extends Error {
     /** Stable code from mcpack-core's Error::code(). */
     public code: string,
     message: string,
-    /** With code `manual_download`: what has to be downloaded by hand. */
-    public files?: ManualFile[],
+    /** `files` with code `manual_download`: what has to be downloaded by hand. `worlds` with `worlds_at_risk`. */
+    public details?: { files?: ManualFile[]; worlds?: WorldAtRisk[] },
   ) {
     super(message);
   }
+}
+
+export type PackFolder = "instance" | "pack" | "manual" | "server";
+export interface LaunchOptions {
+  allowMissing?: boolean;
+  askWorlds?: boolean;
 }
 
 /** Everything the UI needs from the launcher. One implementation per transport. */
@@ -340,7 +369,7 @@ export interface Backend {
   /** Open a web page in the default browser. */
   openUrl(url: string): Promise<void>;
   /** Open a folder of the pack in the system file manager: the instance, the pack, or the one for files downloaded by hand. */
-  openFolder(packId: string, profile: string, what: "instance" | "pack" | "manual"): Promise<void>;
+  openFolder(packId: string, profile: string, what: PackFolder): Promise<void>;
   /** Open the launcher's own folder. */
   openHome(): Promise<void>;
   removeContent(packId: string, slug: string): Promise<void>;
@@ -369,8 +398,11 @@ export interface Backend {
   exportPack(packId: string, profile: string, format: PackFormat, out: string): Promise<ExportReport>;
   /** Current state of every pack that has (or had) a session — includes games started by other processes. */
   instances(): Promise<Record<string, InstanceState>>;
-  /** Returns what there is to note about the launch. `allowMissing`: start without files that only a person can download. */
-  launch(packId: string, profile: string, allowMissing?: boolean): Promise<string[]>;
+  /**
+   * Returns what there is to note about the launch. `allowMissing`: start without files that only a person can download.
+   * `askWorlds`: fail with `worlds_at_risk` when this game would change a world for good.
+   */
+  launch(packId: string, profile: string, opts?: LaunchOptions): Promise<string[]>;
   /** Let the game save and close, or cancel a launch. `now` ends it at once: progress since the last save is lost. */
   stop(packId: string, now?: boolean): Promise<void>;
   /** The end of the log of the last game. */
@@ -404,6 +436,44 @@ export interface Backend {
   pickInstance(kind: "folder" | "archive"): Promise<string | null>;
   /** Ask where to save a file. null = cancelled. */
   pickSave(title: string, defaultName: string, ext: string, label: string): Promise<string | null>;
+
+  /** States of the pack that can be brought back, newest first. */
+  snapshots(packId: string): Promise<{ snapshots: Snapshot[]; total: number }>;
+  /** Keep the state as it is now. `worlds`: folders in saves/ to keep as well. */
+  saveSnapshot(packId: string, profile: string, label: string, worlds: string[]): Promise<Snapshot>;
+  /** What changed from one snapshot to another, or to `now`. `file`: only files with this in their path, with every line. */
+  historyDiff(packId: string, from: string, to: string, file?: string): Promise<HistoryDiff>;
+  restoreSnapshot(packId: string, id: string, what?: { only?: string[]; worlds?: boolean }): Promise<RestoreReport>;
+  deleteSnapshots(packId: string, ids: string[]): Promise<void>;
+  /** The search for what breaks the game: the one that is going on, or the last one. */
+  bisect(packId: string): Promise<Bisect | null>;
+  /** Returns when the search has begun. */
+  startBisect(packId: string, profile: string, opts: BisectStart): Promise<Bisect>;
+  answerBisect(packId: string, outcome: TryOutcome): Promise<Bisect>;
+  /** `forget`: delete what it found out. */
+  stopBisect(packId: string, forget?: boolean): Promise<void>;
+  worlds(packId: string, profile: string): Promise<World[]>;
+  /** Look through worlds block by block: what would vanish with the mods as they are, or `without` some of them. */
+  checkWorlds(packId: string, profile: string, world?: string, without?: string[]): Promise<WorldReport[]>;
+  /** Newest first. One that is running fills up row by row. */
+  benchmarks(packId: string): Promise<Benchmark[]>;
+  /** Returns when it has begun. */
+  startBenchmark(packId: string, profile: string, opts: { seconds?: number; world?: string; packs?: string[] }): Promise<Benchmark>;
+  stopBenchmark(packId: string): Promise<void>;
+  /** Places this pack was synced with, the last one first. */
+  servers(packId: string): Promise<ServerPlace[]>;
+  exportServer(packId: string, profile: string, opts: { memory?: string; port?: number; world?: string; accept_eula?: boolean }): Promise<ServerReport>;
+  /** Take a mod along or leave it out, whatever mcpack thinks; null: let mcpack decide. */
+  chooseServerMod(packId: string, mod: string, on: boolean | null): Promise<void>;
+  syncServer(packId: string, profile: string, opts: SyncOptions): Promise<SyncReport>;
+  /** Start the server once in a throw-away folder. `fix`: leave out mods that only players need until it starts. */
+  testServer(packId: string, profile: string, opts: { accept_eula: boolean; fix?: boolean }): Promise<ServerTest>;
+  stopServerTest(packId: string): Promise<void>;
+  /** `at_ms` is 0 when there are none yet. */
+  sharedSettings(): Promise<SharedSettings>;
+  /** Make the settings of this pack those of all packs. */
+  takeSettings(packId: string, profile: string): Promise<SharedSettings>;
+
   /** Resolves once events arrive. */
   subscribe(fn: (e: BackendEvent) => void): Promise<void>;
 }

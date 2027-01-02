@@ -35,7 +35,8 @@ pub const LOG_LINES: usize = 3000;
 /// even when they fail later on: a launch first brings `pack.lock` up to date.
 const CHANGING: &[&str] = &[
     "pack_init", "pack_add", "pack_remove", "pack_set", "pack_unset", "pack_forget", "pack_delete", "resolve", "update", "sync", "check", "doctor", "repair",
-    "install", "launch", "restart", "smoke_test", "hot_apply", "watch_start", "watch_stop", "import_pack", "import_mrpack",
+    "install", "launch", "restart", "smoke_test", "hot_apply", "watch_start", "watch_stop", "import_pack", "import_mrpack", "history_restore", "server_sync",
+    "server_test",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -291,6 +292,8 @@ impl Bridge {
                     p.log_grew = true;
                 }
             }
+            // The games of a search or a benchmark are not the game of a pack.
+            Event::Session { status, .. } if self.launcher.is_scratch(Path::new(&status.pack_dir)) => {}
             Event::Session { status, .. } => {
                 let mut s = self.state();
                 let p = s.pack(&status.pack_dir);
@@ -299,6 +302,7 @@ impl Bridge {
                     p.set_game(&status);
                 }
             }
+            Event::Progress { pack: Some(pack), .. } if self.launcher.is_scratch(Path::new(&pack)) => {}
             Event::Progress { pack: Some(pack), profile, phase, fraction, detail, .. } => {
                 self.sync_launches();
                 let mut s = self.state();
@@ -326,7 +330,7 @@ impl Bridge {
 
     /// The core knows which launches are in progress, however they began and ended.
     fn sync_launches(&self) {
-        let now: Vec<(String, String)> = self.launcher.launches_in_progress().into_iter().map(|(d, p)| (d.display().to_string(), p)).collect();
+        let now: Vec<(String, String)> = self.launcher.launches_in_progress().into_iter().filter(|(d, _)| !self.launcher.is_scratch(d)).map(|(d, p)| (d.display().to_string(), p)).collect();
         let mut s = self.state();
         for (dir, profile) in &now {
             let p = s.pack(dir);
@@ -345,7 +349,8 @@ impl Bridge {
     /// Everything that no event has to tell.
     pub async fn look_around(&self) {
         let l = self.launcher.clone();
-        let Ok((packs, sessions)) = tauri::async_runtime::spawn_blocking(move || (registry::known_packs(&l.ctx().paths), l.sessions())).await else { return };
+        let Ok((packs, mut sessions)) = tauri::async_runtime::spawn_blocking(move || (registry::known_packs(&l.ctx().paths), l.sessions())).await else { return };
+        sessions.retain(|s| !self.launcher.is_scratch(Path::new(&s.pack_dir)));
         {
             let mut s = self.state();
             s.ids = packs.into_iter().map(|p| (util::path_key(Path::new(&p)), p)).collect();

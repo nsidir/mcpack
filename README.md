@@ -23,6 +23,17 @@ same operations work from the **desktop app**, the **`mcpack` CLI**, scripts, or
   Works on packs, on instance folders of other launchers and on modpack zips.
 - **Runtime diagnostics**: every game leaves a recording of CPU time per thread and mod, garbage
   collection and memory growth; a running game can be sampled and checked for leaks.
+- **History**: every launch and every change leaves a snapshot of the pack. Compare any two down to the
+  single setting in a config file, and go back with one click, worlds included if you like.
+- **Find what broke it**: when the game worked before and does not now, mcpack starts throw-away copies of the
+  pack with halves of what has changed since, until it knows which mod or setting it is.
+- **Worlds are safe**: before a mod goes or the version changes, mcpack reads your worlds block by block and lists
+  exactly what would vanish. It asks before it starts a game that would change a world for good.
+- **Benchmark**: average FPS, 1 % lows and graphics memory of every shader and resource pack, measured in the
+  same view of the same world.
+- **Dedicated server**: a server folder from the pack (without the mods only players need, with a fitting
+  `docker-compose.yml`), a test whether it starts, and configs kept the same on both sides over SSH.
+- **The same settings everywhere**: keys, sound and language changed in one pack are changed in all (if you want).
 - **Every loader, every version**: vanilla, Fabric, Quilt, Forge and NeoForge on any Minecraft
   version they exist for (Forge from 1.6 on, installed from its official installer). The
   in-game agent (status, commands, worlds, screenshots, live reload) works on all of them from
@@ -99,6 +110,10 @@ agent = true
 options = { renderDistance = 4 }
 disable = ["iris"]
 
+[server]                        # server_export / server_sync
+memory = "6G"
+exclude = ["controlling"]       # ids of mods that stay off the server; `include` takes one along
+
 [dev]                           # hot reload (watch_start / mcpack dev / the app's Hot reload switch)
 restart = "ask"                 # "ask" (report restart_needed) or "auto" (restart + rejoin the world)
 config_reload = "restart"       # or "resources" for mods that reload configs with F3+T, or "none"
@@ -143,6 +158,55 @@ Without `jvm.memory`, mcpack chooses by the number of mods and the computer's me
 `stop` asks the game to save and close, and waits for that as long as it works (up to five minutes). Before the
 game itself has started, `stop` cancels the launch.
 
+## History
+
+Before each launch, and before every change made with mcpack, the state of the pack is kept: `pack.toml`, `pack.lock`,
+mods, configs, options. Files are stored once under `<pack>/.mcpack/history`, and mods that the shared store has anyway
+take no space at all. The last 40 automatic snapshots are kept (`history_limit`), those you name yourself always.
+
+- `history_list`, `history_diff` (app: *History*): mods with their versions, and for configs each setting
+  (`performance.chunk_builder_threads: 0 → 4`) and the lines. JSON, TOML, properties, Forge `.cfg` and `options.txt` are
+  read as settings, so a file that was only written in another order does not count as changed.
+- `history_restore`: everything, single files (`only`), or with the worlds in it (`worlds=true`). The state before is
+  kept first, so this can be undone as well.
+- `history_save worlds=["*"]` keeps worlds, too. Only region files that have changed are stored again.
+
+### Finding what broke the game
+
+`bisect_start` (app: *Diagnostics*) compares the pack with the last snapshot that reached its menu and tries halves of the
+changes in a copy of the instance until one is left: a mod, a config file, or several that only fail together. Mods that
+need each other are tried together, and a try that fails in another way than the first does not count. With `world=` the
+copy also enters a copy of that world; with `manual=true` you look at each game and say whether the problem is there. `good=none`
+searches among all mods when there is no snapshot that worked.
+
+## Worlds
+
+`world_check` (app: *Worlds*) reads `level.dat`, every chunk, chest and inventory of a world, and compares the blocks,
+items, entities and dimensions in it with what the installed mods add. `without=["create"]` answers what would vanish if that mod
+were taken out; the app shows it when you remove a mod. Nothing is ever written. Names that mods only make up while the
+game runs cannot be seen in their files; those are listed as doubtful instead of lost.
+
+When a launch would change a world for good (its mods are gone, or the version is another one), the app asks first. Worlds up to
+2 GB are put into the history before that game starts.
+
+## Dedicated server
+
+`server_export` (app: *Server*) writes `<pack>/server`: `docker-compose.yml`, `start.sh`, `start.bat` and `data/`. Which mods
+are for players only comes from their own metadata, from Modrinth, and from what other mods need; the result says why for
+each one. `server_test` starts that server once in a throw-away folder; with `fix=true` it leaves out mods that turn out to
+be for players only, until it starts.
+
+`server_sync target=user@host:/srv/mc` brings mods to the server and configs both ways, by what has changed on each
+side since the last time. What changed on both is left alone until you say which one is right (`prefer`). Worlds, players
+and logs are never touched. It uses your `ssh`, without asking for passwords. See it first with `dry_run=true`.
+
+## Benchmark
+
+`benchmark_start` (app: *Diagnostics*) opens the game once in a throw-away copy with your settings, stands still in the same
+place, and switches from one shader or resource pack to the next. At the end it measures the plain game again: the difference
+is the noise, and a pack that costs less than that costs nothing. Graphics memory comes from the driver: NVIDIA tells what is used,
+AMD how much less is free, others nothing. Shaders need Iris or OptiFine in the pack.
+
 ## Mod graph
 
 `mod_graph` (app: *Mod graph*, or *Inspect a modpack* for packs of other launchers) opens every jar
@@ -158,7 +222,8 @@ and relates the mods. An edge points from the mod that uses to the one it uses:
 
 Every edge has a weight and its evidence. `mod_usage` answers "is this mod used?" with *required*,
 *used*, *optional* or *unused*, what would stop loading without it, and which libraries only it
-needs; with `find=` it looks up an item, recipe, tag or config. `out=` exports JSON, GraphML, DOT, CSV
+needs. *Insights* lists libraries that nothing uses any more, ores and materials that several mods add, and mods that do the same
+job; with `find=` it looks up an item, recipe, tag or config. `out=` exports JSON, GraphML, DOT, CSV
 or a Chrome trace of the scan. References that only exist at runtime (names built from pieces, reflection) are not seen.
 
 ## Runtime diagnostics
@@ -180,7 +245,8 @@ not Java threads and are only reported as a sum. It needs a game launched by mcp
 
 `MCPACK_HOME` (default `%APPDATA%\mcpack` / `~/.local/share/mcpack`): shared caches,
 `config.toml`, `sessions/` (running games, visible across processes), `activity.jsonl`
-(journal of every tool call), `packs.json` (known packs).
+(journal of every tool call), `packs.json` (known packs), `shared-settings.json` (settings that all packs share),
+`scratch/` (throw-away copies of searches, benchmarks and server tests; deleted when they end).
 
 ## Loaders
 

@@ -28,6 +28,7 @@ final class Handlers {
     private final Game g;
     private final Legacy legacy;
     private final State state;
+    private final Bench bench;
     /** Counts the worlds entered by request: only the last one's questions are answered. */
     private volatile int joins;
 
@@ -39,7 +40,12 @@ final class Handlers {
     Handlers(Game g) {
         this.g = g;
         this.state = new State(g);
+        this.bench = new Bench(g);
         this.legacy = g.legacy() ? new Legacy(g, state) : null;
+    }
+
+    void hideWindow() {
+        bench.hideWindow();
     }
 
     Object dispatch(String method, final Map<String, Object> p) throws Exception {
@@ -49,6 +55,8 @@ final class Handlers {
         if (method.equals("memory")) return Memory.now();
         if (method.equals("histogram")) return Memory.histogram(g.instrumentation(), (int) longOf(p, "max", 400));
         if (method.equals("heap_dump")) return Memory.dump(p.get("path") == null ? null : p.get("path").toString());
+        Object measured = bench.dispatch(method, p);
+        if (measured != null) return measured;
         if (legacy != null) return legacy.dispatch(method, p);
         switch (method) {
             case "status":
@@ -342,16 +350,20 @@ final class Handlers {
         if (e instanceof List) {
             for (Object x : (List<Object>) e) enable.add(String.valueOf(x));
         }
+        // No other packs of the player than these; what belongs to the game and its mods stays.
+        final boolean only = Boolean.TRUE.equals(p.get("only"));
         final Object mc = g.requireMc();
         Object pending = g.onClient(new Callable<Object>() {
             @Override
             public Object call() {
                 Object repo = g.call(mc, "getResourcePackRepository");
                 g.call(repo, "reload");
-                if (enable.isEmpty()) return g.call(mc, "reloadResourcePacks");
+                if (enable.isEmpty() && !only) return g.call(mc, "reloadResourcePacks");
                 Object options = g.get(mc, "options");
+                if (only) removeFiles((List<String>) g.get(options, "resourcePacks"));
                 if (g.has(repo, "getSelectedIds", 0)) {
                     Set<String> selected = new LinkedHashSet<String>((Collection<String>) g.call(repo, "getSelectedIds"));
+                    if (only) removeFiles(selected);
                     Collection<String> available = (Collection<String>) g.call(repo, "getAvailableIds");
                     for (String id : enable) if (available.contains(id)) selected.add(id);
                     g.call(repo, "setSelected", selected);
@@ -391,6 +403,12 @@ final class Handlers {
             }
         }));
         return o;
+    }
+
+    private static void removeFiles(Collection<String> packs) {
+        for (java.util.Iterator<String> i = packs.iterator(); i.hasNext(); ) {
+            if (i.next().startsWith("file/")) i.remove();
+        }
     }
 
     private void waitForOverlay(final Object mc, int secs) throws Exception {

@@ -88,19 +88,14 @@ pub async fn resolve(ctx: &Ctx, pack: &Pack, old: Option<&LockFile>, mut policy:
     let loader_spec = &pack.file.pack.loader;
     let compatible_old = old.filter(|o| o.minecraft == mc && o.loader == loader_spec.kind);
 
-    let loader_version = if loader_spec.kind == LoaderKind::Vanilla {
-        String::new()
-    } else if (loader_spec.version == "latest" || loader_spec.version.is_empty())
-        && !policy.all
-        && compatible_old.is_some_and(|o| !o.loader_version.is_empty())
-    {
-        compatible_old.map(|o| o.loader_version.clone()).unwrap_or_default()
-    } else {
-        loader::resolve_loader_version(&ctx.http, loader_spec.kind, &mc, &loader_spec.version).await?
+    let latest = loader_spec.version == "latest" || loader_spec.version.is_empty();
+    let locked_loader = compatible_old.map(|o| &o.loader_version).filter(|v| !v.is_empty() && if latest { !policy.all } else { **v == loader_spec.version });
+    let loader_version = match locked_loader {
+        _ if loader_spec.kind == LoaderKind::Vanilla => String::new(),
+        Some(v) => v.clone(),
+        None => loader::resolve_loader_version(&ctx.http, loader_spec.kind, &mc, &loader_spec.version).await?,
     };
 
-    let needs_cf = pack.all_specs().iter().any(|s| s.source == Source::Curseforge);
-    let cf = if needs_cf { Some(CurseForge::new(ctx.http.clone(), &ctx.cfg())?) } else { None };
     let mut pins = HashMap::new();
     for s in pack.all_specs() {
         if let (Source::Modrinth | Source::Curseforge, Some(id)) = (s.source, &s.id) {
@@ -118,6 +113,12 @@ pub async fn resolve(ctx: &Ctx, pack: &Pack, old: Option<&LockFile>, mut policy:
         .into_iter()
         .filter(|s| policy.all || policy.only.iter().any(|i| s.matches(i)) || !locked.contains(s.resolution_fingerprint().as_str()))
         .collect();
+    let needs_cf = pack.all_specs().iter().any(|s| s.source == Source::Curseforge);
+    let cf = match needs_cf.then(|| CurseForge::new(ctx.http.clone(), &ctx.cfg())) {
+        // Without a key a mod can still be taken out, when all the others are locked.
+        Some(Err(e)) if fetch.iter().any(|s| s.source == Source::Curseforge) => return Err(e),
+        cf => cf.and_then(Result::ok),
+    };
     let of = |source: Source, pinned: bool| fetch.iter().filter(move |s| s.source == source && s.is_pinned() == pinned);
     if let Some(cf) = &cf {
         let files: Vec<u64> = of(Source::Curseforge, true).filter_map(|s| s.version_spec().parse().ok()).collect();
@@ -251,6 +252,10 @@ fn diff(old: Option<&LockFile>, new: &LockFile) -> (Vec<EntryChange>, Vec<EntryC
 }
 
 impl<'a> Resolver<'a> {
+    fn curseforge(&self) -> Result<CurseForge> {
+        self.cf.clone().map_or_else(|| CurseForge::new(self.ctx.http.clone(), &self.ctx.cfg()), Ok)
+    }
+
     fn wants_update(&self, spec: &ModSpec) -> bool {
         self.policy.all || self.policy.only.iter().any(|i| spec.matches(i))
     }
@@ -290,7 +295,7 @@ impl<'a> Resolver<'a> {
                         }
                     },
                     _ => {
-                        let cf = self.cf.clone().ok_or_else(|| Error::Config("CurseForge client unavailable".into()))?;
+                        let cf = self.curseforge()?;
                         let found = cf
                             .resolve(&id, spec.version_spec(), spec.kind, spec.channel, &self.mc, self.loader, &mut self.warnings)
                             .await;
@@ -425,7 +430,7 @@ impl<'a> Resolver<'a> {
             if let Some(v) = self.pins.get(&format!("{}:{pid}", source.as_str())).cloned() {
                 return match source {
                     Source::Curseforge => {
-                        let cf = self.cf.clone().ok_or_else(|| Error::Config("CurseForge client unavailable".into()))?;
+                        let cf = self.curseforge()?;
                         cf.resolve(pid, &v, None, None, &self.mc, self.loader, &mut self.warnings).await
                     }
                     _ => self.mr.resolve(pid, &v, None, None, &self.mc, self.loader, &mut self.warnings).await,
@@ -434,7 +439,7 @@ impl<'a> Resolver<'a> {
         }
         match source {
             Source::Curseforge => {
-                let cf = self.cf.clone().ok_or_else(|| Error::Config("CurseForge client unavailable".into()))?;
+                let cf = self.curseforge()?;
                 cf.resolve_dep(dep, &self.mc, self.loader, &mut self.warnings).await
             }
             _ => self.mr.resolve_dep(dep, &self.mc, self.loader, &mut self.warnings).await,

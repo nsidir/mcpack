@@ -13,9 +13,11 @@ use super::{args, memory, ExitInfo, LaunchOptions, Session, SessionStatus, Start
 use crate::agent::{self, AgentEndpoint};
 use crate::diagnose::{self, Diagnosis};
 use crate::error::{Error, Result};
+use crate::history::{History, Played};
 use crate::pack::{self, EffectiveProfile, Pack};
 use crate::testing::{ReadyOutcome, Want};
 use crate::registry::{self, LogFile, SessionRecord};
+use crate::worlds::Told;
 use crate::{hotswap, install, instance, paths, process, runtime, util, LaunchResult, Launcher, LogsResult};
 
 /// Ended games whose log stays in memory; the others are read from disk when asked for.
@@ -250,10 +252,11 @@ impl Launcher {
     pub async fn launch(&self, dir: &Path, opts: LaunchOptions) -> Result<LaunchResult> {
         let dir = Self::norm(dir);
         let profile = profile_of(&opts);
-        let steps = async {
+        // On the heap: everything a launch goes through would be part of every future that launches.
+        let steps = Box::pin(async {
             let _g = self.lock_pack(&dir).await?;
             self.launch_steps(&dir, opts).await
-        };
+        });
         self.cancellable(&dir, profile, steps).await
     }
 
@@ -343,8 +346,23 @@ impl Launcher {
             quick_play_world: opts.world.clone(),
         };
         install::link_legacy_resources(&inst, &params.game_dir)?;
+        if let Err(e) = self.apply_shared_settings(dir, &profile) {
+            sync.warnings.push(format!("the settings shared by all packs were not applied: {e}"));
+        }
+        let risks = if self.is_scratch(dir) { vec![] } else { self.worlds_at_risk(dir, &profile).await };
+        let told = Told::read(dir);
+        if opts.ask_worlds {
+            let news = told.news(&profile, &risks);
+            if !news.is_empty() {
+                return Err(Error::WorldsAtRisk(news));
+            }
+        }
+        sync.warnings.extend(risks.iter().map(|r| r.warning()));
+        let worlds = risks.iter().filter(|r| r.kept).map(|r| format!("{profile}/{}", r.id)).collect();
+        told.tell(&profile, &risks);
+        let snapshot = self.remember_worlds(dir, "launch", worlds).await.map(|s| s.id);
         prog("launch", None, "starting the game".into());
-        let session = super::spawn(&self.ctx, Start { install: &inst, params, pack_dir: dir, profile: &profile, agent, hotswap, options: opts })?;
+        let session = super::spawn(&self.ctx, Start { install: &inst, params, pack_dir: dir, profile: &profile, agent, hotswap, options: LaunchOptions { ask_worlds: false, ..opts } })?;
         for w in &sync.warnings {
             session.push_log(&format!("[mcpack] warning: {w}"));
         }
@@ -353,7 +371,7 @@ impl Launcher {
             ev.progress_profile(Some(&pack_s), Some(&profile), Some(&session.id), "agent", None, "waiting for the in-game agent");
         }
         let (this, s) = (self.clone(), session.clone());
-        tokio::spawn(async move { this.accompany_start(s, join).await });
+        tokio::spawn(async move { this.accompany(s, join, snapshot).await });
         Ok(LaunchResult { session: session.status(), sync, install: summary })
     }
 
@@ -369,9 +387,49 @@ impl Launcher {
         self.records.prune(&self.ctx.paths, KEEP_RECORDS_MS);
     }
 
+    /// Stay with a game until it ends, and write down in the pack's history how it went.
+    async fn accompany(&self, session: Arc<Session>, join: Option<String>, snapshot: Option<String>) {
+        let snapshots: Mutex<Vec<String>> = Mutex::new(snapshot.into_iter().collect());
+        let note = |outcome: &str| {
+            for id in snapshots.lock().expect("snapshots").iter() {
+                let played = Played { at_ms: session.started_ms, profile: session.profile.clone(), session: session.id.clone(), outcome: outcome.into() };
+                if let Err(e) = History::open(&session.pack_dir).played(id, played) {
+                    tracing::warn!("cannot write down how the game went: {e}");
+                }
+            }
+        };
+        note("started");
+        let known = !snapshots.lock().expect("snapshots").is_empty();
+        let mut settings = self.watch_settings(&session.pack_dir, &session.profile);
+        self.accompany_start(&session, join, &note).await;
+        if let Some(w) = settings.as_mut().filter(|_| session.running() && session.ready_after_ms().is_some()) {
+            w.menu();
+        }
+        if known && session.running() && session.ready_after_ms().is_some() {
+            // Mods write their settings while they start: what they make of them belongs to the state that works.
+            // The one from before stays, for when a mod throws away what was in there.
+            if let Some(s) = self.remember_state(&session.pack_dir, "came to the menu").await {
+                let mut all = snapshots.lock().expect("snapshots");
+                if !all.contains(&s.id) {
+                    all.push(s.id);
+                }
+            }
+            note("ok");
+        }
+        while session.running() {
+            session.wait_exit(Duration::from_secs(3600)).await;
+        }
+        if session.exit().is_some_and(|e| e.crashed) {
+            note("crashed");
+        }
+        if let Some(w) = settings {
+            self.keep_settings(w);
+        }
+    }
+
     /// Notice when the game is there, for everyone who asks for its state, and open the world in
     /// versions that need help with that.
-    async fn accompany_start(&self, session: Arc<Session>, join: Option<String>) {
+    async fn accompany_start(&self, session: &Arc<Session>, join: Option<String>, note: &(impl Fn(&str) + Sync)) {
         let s = SessionRef::Local(session.clone());
         let want = if join.is_some() { Want::Menu } else { Want::Any };
         loop {
@@ -382,10 +440,12 @@ impl Launcher {
                 // Some of these screens have a button to go on anyway.
                 ReadyOutcome::Failed => {
                     session.set_problem(r.detail.as_deref().unwrap_or("the game shows an error"));
+                    note("failed");
                     tokio::time::sleep(Duration::from_secs(3)).await;
                 }
             }
         }
+        note("ok");
         let (Some(world), Some(a)) = (join, &session.agent) else { return };
         if let Err(e) = a.call("join_world", json!({"level_id": world}), Duration::from_secs(30)).await {
             session.push_log(&format!("[mcpack] cannot open the world '{world}': {e}"));
@@ -491,7 +551,7 @@ impl Launcher {
         opts.world = opts.world.filter(|w| world_exists(&s.instance_dir(), w).is_ok());
         self.stop(s.id(), None).await?;
         let profile = profile_of(&opts);
-        self.cancellable(&dir, profile, self.launch_steps(&dir, opts)).await
+        self.cancellable(&dir, profile, Box::pin(self.launch_steps(&dir, opts))).await
     }
 
     pub fn logs(&self, id: &str, since: Option<u64>, tail: Option<usize>, grep: Option<&str>) -> Result<LogsResult> {
@@ -574,7 +634,7 @@ fn profile_of(opts: &LaunchOptions) -> String {
     opts.profile.clone().unwrap_or_else(|| pack::DEFAULT_PROFILE.to_string())
 }
 
-fn world_exists(game_dir: &Path, world: &str) -> Result<()> {
+pub(crate) fn world_exists(game_dir: &Path, world: &str) -> Result<()> {
     let saves = game_dir.join("saves");
     if Path::new(world).file_name().is_some_and(|n| n == world) && saves.join(world).join("level.dat").is_file() {
         return Ok(());

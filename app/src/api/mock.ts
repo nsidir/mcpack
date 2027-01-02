@@ -4,6 +4,7 @@
 // - importing a pack gives one with a file to download by hand, which the launch then asks for
 // - "Vanilla Plus" crashes until "Find and fix" has been used on it
 // - "Shader Lab" takes a while to save and close
+// - "Create Lite" has a world that the next game would change for good, which the launch asks about
 // - "Old Server Pack" cannot be read; with #fail in the address the launcher does not start at first
 
 import {
@@ -24,6 +25,7 @@ import {
 } from "./types";
 import type { Problem } from "./insight";
 import type { LogLevel, RawLine } from "./log";
+import { mockAtRisk, mockCare, mockToldWorlds } from "./mockCare";
 import { mockFind, mockGraph, mockLeak, mockRuntime, mockUsage, mockUsages } from "./mockInsight";
 
 const listeners = new Set<(e: BackendEvent) => void>();
@@ -93,7 +95,7 @@ const missing = new Map<string, ManualFile[]>();
 const broken = new Set(["vanilla-plus"]);
 
 const details = (packId: string): PackDetails => ({
-  content: [...(content[packId] ?? [])],
+  content: (content[packId] ?? []).map((c) => ({ ...c, filename: `${c.slug === "ferrite-core" ? "ferritecore" : c.slug}-1.0.0.jar` })),
   memory: { set: memory[packId], automatic: (content[packId]?.length ?? 0) > 40 ? 6144 : 4096, computer: 16_310 },
 });
 
@@ -182,6 +184,8 @@ let config: GlobalConfig = {
   username: "Player",
   download_concurrency: 24,
   java_path: null,
+  history_limit: 40,
+  share_settings: false,
 };
 
 const now = Date.now();
@@ -508,6 +512,15 @@ function simulateChange(pack: Pack) {
 // ---------------------------------------------------------------- backend
 
 export const mockBackend: Backend = {
+  ...mockCare({
+    pack: (id) => findPack(id),
+    content: (id) => content[id] ?? [],
+    changed: (packId) => emit({ type: "content", packId, details: details(packId) }),
+    mend: (id) => void broken.delete(id),
+    work: (packId, work) => emit({ type: "work", packId, work }),
+    track: (tool, packId, summary, params, fn) => track(tool, packId, summary, params, fn),
+  }),
+
   async info() {
     if (location.hash === "#fail") {
       location.hash = "";
@@ -799,14 +812,20 @@ export const mockBackend: Backend = {
     return Object.fromEntries([...sessions].map(([id, s]) => [id, s.state]));
   },
 
-  launch(packId, profile, allowMissing) {
+  launch(packId, profile, { allowMissing, askWorlds } = {}) {
     const pack = findPack(packId);
     return track("launch", packId, `Launched profile ${profile}`, { pack: pack.path, profile }, async () => {
       const s = session(packId);
       const files = missing.get(packId);
       if (files && !allowMissing) {
         await sleep(700);
-        throw new BackendError("manual_download", `1 file can only be downloaded by hand: ${files[0].filename}`, files);
+        throw new BackendError("manual_download", `1 file can only be downloaded by hand: ${files[0].filename}`, { files });
+      }
+      const worlds = mockAtRisk(pack);
+      if (worlds.length && askWorlds) {
+        await sleep(700);
+        mockToldWorlds(pack);
+        throw new BackendError("worlds_at_risk", `this would change ${worlds.map((w) => w.name).join(", ")} for good`, { worlds });
       }
       if (s.state.status === "running" || s.state.status === "preparing" || s.state.status === "stopping")
         throw new BackendError("launch", "launch failed: a session is already active for this profile");

@@ -222,6 +222,35 @@ impl Modrinth {
         })
     }
 
+    /// What the authors say about the server side of these files: `required`, `optional`, `unsupported` or
+    /// `unknown`, by SHA-1. Files Modrinth does not know are absent.
+    pub async fn server_sides(&self, hashes: &[String]) -> Result<std::collections::HashMap<String, String>> {
+        #[derive(Deserialize)]
+        struct Of {
+            project_id: String,
+        }
+        #[derive(Deserialize)]
+        struct Side {
+            id: String,
+            server_side: String,
+        }
+        let mut projects: Vec<(String, String)> = Vec::new();
+        for chunk in hashes.chunks(500) {
+            let body = serde_json::json!({ "hashes": chunk, "algorithm": "sha1" });
+            let found: std::collections::HashMap<String, Of> = self.http.post_json_with(&format!("{}/version_files", self.api), &body, |r| r).await?;
+            projects.extend(found.into_iter().map(|(h, v)| (h.to_ascii_lowercase(), v.project_id)));
+        }
+        let mut ids: Vec<&String> = projects.iter().map(|(_, p)| p).collect();
+        ids.sort();
+        ids.dedup();
+        let mut sides = std::collections::HashMap::new();
+        for chunk in ids.chunks(100) {
+            let list: Vec<Side> = self.http.json_with(&format!("{}/projects", self.api), |r| r.query(&[("ids", serde_json::to_string(chunk).unwrap_or_default())])).await?;
+            sides.extend(list.into_iter().map(|s| (s.id, s.server_side)));
+        }
+        Ok(projects.into_iter().filter_map(|(h, p)| Some((h, sides.get(&p)?.clone()))).collect())
+    }
+
     /// Look up versions by file SHA-1 (`POST /version_files`). Returns `sha1 -> download file`
     /// for every hash Modrinth knows; unknown hashes are simply absent.
     pub async fn files_by_sha1(&self, hashes: &[String]) -> Result<std::collections::HashMap<String, VFile>> {

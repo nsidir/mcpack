@@ -15,11 +15,11 @@ pnpm build        # type-check + production bundle only
 | Path | What |
 | --- | --- |
 | `src/api/types.ts` | Domain types and the `Backend` interface — the only thing the UI knows about the launcher |
-| `src/api/mock.ts` | Simulated backend (default). Fake packs, a timed launch, a fake in-game agent |
+| `src/api/mock.ts` | Simulated backend (default). Fake packs, a timed launch, a fake in-game agent; `mockInsight.ts` has the graph and recordings, `mockCare.ts` history, search, worlds, benchmarks and server |
 | `src/api/native.ts` | Real transport: Tauri `invoke` + events |
 | `src/store.ts` | App state (zustand) and the shared actions used by buttons, palette and shortcuts |
 | `src/components/` | Primitives (`ui.tsx`), window chrome (`Shell.tsx`), palette and dialogs (`Dialogs.tsx`) |
-| `src/views/` | Pack view and its tabs, Activity, Settings |
+| `src/views/` | Pack view and its tabs, the search and benchmark panels of Diagnostics, Activity, Settings |
 | `src/styles.css` | Design tokens (dark + light) and all styles |
 | `src-tauri/` | Frameless window shell. Standalone crate, not part of the root workspace |
 
@@ -38,7 +38,7 @@ simulation inside the shell, set `VITE_MCPACK_BACKEND=mock`.
 
 ## Keyboard
 
-`Ctrl+K` command palette · `Ctrl+Enter` launch · `Ctrl+1…6` pack tabs · `Ctrl+,` settings
+`Ctrl+K` command palette · `Ctrl+Enter` launch · `Ctrl+1…9` pack tabs · `Ctrl+,` settings
 
 ## Icon
 

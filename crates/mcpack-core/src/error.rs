@@ -47,6 +47,9 @@ pub enum Error {
     /// Files whose authors only allow downloads from their web page, and which are not there yet.
     #[error("{}", manual_message(.0))]
     ManualDownload(Vec<ManualDownload>),
+    /// A launch was to ask first before it changes worlds for good.
+    #[error("{}", .0.iter().map(|w| w.warning()).collect::<Vec<_>>().join("; "))]
+    WorldsAtRisk(Vec<crate::worlds::AtRisk>),
     /// Somebody stopped it before it was done.
     #[error("{0} was cancelled")]
     Cancelled(&'static str),
@@ -72,15 +75,17 @@ impl Error {
             Error::Agent(_) => "agent",
             Error::Config(_) => "config",
             Error::ManualDownload(_) => "manual_download",
+            Error::WorldsAtRisk(_) => "worlds_at_risk",
             Error::Cancelled(_) => "cancelled",
             Error::Other(_) => "other",
         }
     }
 
-    /// What the message says in words, for programs: the files of `manual_download`.
+    /// What the message says in words, for programs: the files of `manual_download`, the worlds of `worlds_at_risk`.
     pub fn details(&self) -> Option<serde_json::Value> {
         match self {
             Error::ManualDownload(files) => Some(serde_json::json!({ "files": files })),
+            Error::WorldsAtRisk(worlds) => Some(serde_json::json!({ "worlds": worlds })),
             _ => None,
         }
     }

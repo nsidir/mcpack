@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::pack::edit::json_to_value;
 use crate::util::{self, TextFile};
 
-mod forgecfg;
+pub(crate) mod forgecfg;
 pub(crate) mod json5;
 
 /// Flatten a patch table into (path, value) pairs. Nested tables recurse; keys containing
