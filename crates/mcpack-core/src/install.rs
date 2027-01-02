@@ -474,7 +474,6 @@ pub fn link_legacy_resources(inst: &GameInstall, game_dir: &Path) -> Result<()> 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::meta::mojang::JavaVersionRef;
     use std::io::Write;
 
     /// An installed 1.12.2 that exists only on paper.
@@ -559,7 +558,7 @@ pub(crate) mod tests {
         std::fs::write(&mojang, "").unwrap();
         std::fs::write(ctx.paths.java().join("jre-legacy").join(java::COMPLETE), "8").unwrap();
         let mut version = fake_install().version;
-        version.java_version = Some(JavaVersionRef { component: "jre-legacy".into(), major_version: 8 });
+        version.java_version = Some(crate::meta::mojang::JavaVersionRef { component: "jre-legacy".into(), major_version: 8 });
 
         let pick = |version: VersionJson, of_pack: Option<String>| async move {
             let mut w = vec![];
@@ -580,7 +579,7 @@ pub(crate) mod tests {
         let folder = tmp.path().join("21").display().to_string();
         assert_eq!(pick(version.clone(), Some(format!("\"{folder}\""))).await.unwrap(), (j21.clone(), Some(21), vec![]));
         assert!(pick(version.clone(), Some("/nowhere/java".into())).await.unwrap_err().to_string().contains("jvm.java"));
-        version.java_version = Some(JavaVersionRef { component: "java-runtime-gamma".into(), major_version: 17 });
+        version.java_version = Some(crate::meta::mojang::JavaVersionRef { component: "java-runtime-gamma".into(), major_version: 17 });
         assert!(pick(version, Some(j8)).await.unwrap_err().to_string().contains("needs Java 17"));
     }
 }

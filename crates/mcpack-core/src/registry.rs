@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn damaged_pack_list_is_rebuilt() {
         let (_d, paths) = paths();
-        let pack = paths.home.join("packs/one");
+        let pack = paths.home.join("packs").join("one");
         util::write_atomic(&pack.join(crate::pack::PACK_FILE), b"").unwrap();
         util::write_atomic(&packs_path(&paths), b"[\"/a\", ").unwrap();
         remember_pack(&paths, Path::new("/b"));
